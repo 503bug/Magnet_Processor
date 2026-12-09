@@ -2811,11 +2811,11 @@
     ]
   },
   "Input/File_035.xlsx": {
-    "processed_rows": 4350,
+    "processed_rows": 4400,
     "total_rows": 5000,
     "file_hash": "577ba0498171a1d97619ff329f01865d",
     "completed": false,
-    "last_modified": "2026-12-09T10:45:41.584343",
+    "last_modified": "2026-12-09T11:02:24.381142",
     "batches_created": [
       1,
       2,
@@ -2903,7 +2903,8 @@
       84,
       85,
       86,
-      87
+      87,
+      88
     ]
   },
   "Input/File_059.xlsx": {
@@ -4209,5 +4210,5 @@
     "last_modified": "",
     "batches_created": []
   },
-  "_updated_at": "2026-12-09T10:45:41.584353"
+  "_updated_at": "2026-12-09T11:02:24.381154"
 }
