@@ -1,0 +1,26 @@
+name: Cleanup workflow runs (temporary)
+on:
+  workflow_dispatch:
+permissions:
+  actions: write
+  contents: read
+jobs:
+  cleanup:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Delete all workflow runs except this one
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          CURRENT_RUN_ID: ${{ github.run_id }}
+        run: |
+          ids=$(gh api --paginate "repos/$REPO/actions/runs?per_page=100" --jq '.workflow_runs[].id')
+          echo "total runs found:"
+          echo "$ids" | wc -l
+          for id in $ids; do
+            if [ "$id" != "$CURRENT_RUN_ID" ]; then
+              gh api -X DELETE "repos/$REPO/actions/runs/$id" || { sleep 5; gh api -X DELETE "repos/$REPO/actions/runs/$id" || echo "FAILED $id"; }
+              sleep 0.1
+            fi
+          done
+          echo DONE
