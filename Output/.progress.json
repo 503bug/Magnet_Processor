@@ -1,0 +1,477 @@
+{
+  "Input/File_026.xlsx": {
+    "processed_rows": 0,
+    "total_rows": 0,
+    "file_hash": "7ffbf0e0103934ec125777040226bb2a",
+    "completed": false,
+    "last_modified": "",
+    "batches_created": []
+  },
+  "Input/File_046.xlsx": {
+    "processed_rows": 0,
+    "total_rows": 0,
+    "file_hash": "10a3a6508d96a4e224563cc673de4ce1",
+    "completed": false,
+    "last_modified": "",
+    "batches_created": []
+  },
+  "Input/File_022.xlsx": {
+    "processed_rows": 0,
+    "total_rows": 0,
+    "file_hash": "3910b8c8ced3a547c4e2e0d0c1987538",
+    "completed": false,
+    "last_modified": "",
+    "batches_created": []
+  },
+  "Input/File_055.xlsx": {
+    "processed_rows": 0,
+    "total_rows": 0,
+    "file_hash": "f0c224cdc16365beeaa55c16b2ae1872",
+    "completed": false,
+    "last_modified": "",
+    "batches_created": []
+  },
+  "Input/File_058.xlsx": {
+    "processed_rows": 0,
+    "total_rows": 0,
+    "file_hash": "91ee77d401811b8d02b89d6daea9c20c",
+    "completed": false,
+    "last_modified": "",
+    "batches_created": []
+  },
+  "Input/File_002.xlsx": {
+    "processed_rows": 0,
+    "total_rows": 0,
+    "file_hash": "add1b89bb24370a02b4ad3e7bb8c87bc",
+    "completed": false,
+    "last_modified": "",
+    "batches_created": []
+  },
+  "Input/File_038.xlsx": {
+    "processed_rows": 0,
+    "total_rows": 0,
+    "file_hash": "e63fc0809163d5720bb04116e7f22946",
+    "completed": false,
+    "last_modified": "",
+    "batches_created": []
+  },
+  "Input/File_023.xlsx": {
+    "processed_rows": 0,
+    "total_rows": 0,
+    "file_hash": "b5dab6374ab2d3641d9eeca5b0000a94",
+    "completed": false,
+    "last_modified": "",
+    "batches_created": []
+  },
+  "Input/File_019.xlsx": {
+    "processed_rows": 0,
+    "total_rows": 0,
+    "file_hash": "c3c74a3085b1db6b136516049a9999b5",
+    "completed": false,
+    "last_modified": "",
+    "batches_created": []
+  },
+  "Input/File_056.xlsx": {
+    "processed_rows": 0,
+    "total_rows": 0,
+    "file_hash": "8f3abec58ab041a59425bc1c22ea8d27",
+    "completed": false,
+    "last_modified": "",
+    "batches_created": []
+  },
+  "Input/File_007.xlsx": {
+    "processed_rows": 0,
+    "total_rows": 0,
+    "file_hash": "e4a591a1ed2124b1b43e5bf5163c233a",
+    "completed": false,
+    "last_modified": "",
+    "batches_created": []
+  },
+  "Input/File_003.xlsx": {
+    "processed_rows": 0,
+    "total_rows": 0,
+    "file_hash": "120ce40c869e0ae101a5ca81c2aaf253",
+    "completed": false,
+    "last_modified": "",
+    "batches_created": []
+  },
+  "Input/File_027.xlsx": {
+    "processed_rows": 0,
+    "total_rows": 0,
+    "file_hash": "27fe5eadb20632b4d79e2f0c3e1babdd",
+    "completed": false,
+    "last_modified": "",
+    "batches_created": []
+  },
+  "Input/File_024.xlsx": {
+    "processed_rows": 0,
+    "total_rows": 0,
+    "file_hash": "56ec93b04a83f565f2bcefeac4228fe4",
+    "completed": false,
+    "last_modified": "",
+    "batches_created": []
+  },
+  "Input/File_043.xlsx": {
+    "processed_rows": 0,
+    "total_rows": 0,
+    "file_hash": "1983f7e27e61faa71db4c6eaed5b6979",
+    "completed": false,
+    "last_modified": "",
+    "batches_created": []
+  },
+  "Input/File_059.xlsx": {
+    "processed_rows": 0,
+    "total_rows": 0,
+    "file_hash": "f723577db23951b630c330151aa7c944",
+    "completed": false,
+    "last_modified": "",
+    "batches_created": []
+  },
+  "Input/File_051.xlsx": {
+    "processed_rows": 0,
+    "total_rows": 0,
+    "file_hash": "948b7429de362dff5298c143bb87d2e7",
+    "completed": false,
+    "last_modified": "",
+    "batches_created": []
+  },
+  "Input/File_039.xlsx": {
+    "processed_rows": 0,
+    "total_rows": 0,
+    "file_hash": "92f7afaacae4f4a9f1932074f215c402",
+    "completed": false,
+    "last_modified": "",
+    "batches_created": []
+  },
+  "Input/File_037.xlsx": {
+    "processed_rows": 0,
+    "total_rows": 0,
+    "file_hash": "04c703ca2229ce1a48e164ba3a52fb35",
+    "completed": false,
+    "last_modified": "",
+    "batches_created": []
+  },
+  "Input/File_013.xlsx": {
+    "processed_rows": 0,
+    "total_rows": 0,
+    "file_hash": "015079af44c04126d82a00b0422bfe21",
+    "completed": false,
+    "last_modified": "",
+    "batches_created": []
+  },
+  "Input/File_008.xlsx": {
+    "processed_rows": 0,
+    "total_rows": 0,
+    "file_hash": "fe2f39b6aa2d64d48b9f5c9b03718371",
+    "completed": false,
+    "last_modified": "",
+    "batches_created": []
+  },
+  "Input/File_018.xlsx": {
+    "processed_rows": 0,
+    "total_rows": 0,
+    "file_hash": "64266e5ea8520b51eb0536aa629f40f6",
+    "completed": false,
+    "last_modified": "",
+    "batches_created": []
+  },
+  "Input/File_021.xlsx": {
+    "processed_rows": 0,
+    "total_rows": 0,
+    "file_hash": "afd75dfba43e5e2bd362bd861565ae2f",
+    "completed": false,
+    "last_modified": "",
+    "batches_created": []
+  },
+  "Input/File_050.xlsx": {
+    "processed_rows": 0,
+    "total_rows": 0,
+    "file_hash": "32ad919be2d55a4cde0c8d9625866e6f",
+    "completed": false,
+    "last_modified": "",
+    "batches_created": []
+  },
+  "Input/File_015.xlsx": {
+    "processed_rows": 0,
+    "total_rows": 0,
+    "file_hash": "5f202af4fa83fd918a79c17ab52ec2ee",
+    "completed": false,
+    "last_modified": "",
+    "batches_created": []
+  },
+  "Input/File_044.xlsx": {
+    "processed_rows": 0,
+    "total_rows": 0,
+    "file_hash": "a612b7a4bd6eeca595cdcbdce5f852e5",
+    "completed": false,
+    "last_modified": "",
+    "batches_created": []
+  },
+  "Input/File_004.xlsx": {
+    "processed_rows": 0,
+    "total_rows": 0,
+    "file_hash": "26b8f420664f7e1410ba6dcaafac9f62",
+    "completed": false,
+    "last_modified": "",
+    "batches_created": []
+  },
+  "Input/File_001.xlsx": {
+    "processed_rows": 50,
+    "total_rows": 5000,
+    "file_hash": "ce92e3af36c1cf23ac6f88acdb08e9a4",
+    "completed": false,
+    "last_modified": "2026-12-22T05:26:02.515074",
+    "batches_created": [
+      1
+    ]
+  },
+  "Input/File_005.xlsx": {
+    "processed_rows": 0,
+    "total_rows": 0,
+    "file_hash": "ed6bda7dc37ce5a96ec605bd4e4af925",
+    "completed": false,
+    "last_modified": "",
+    "batches_created": []
+  },
+  "Input/File_033.xlsx": {
+    "processed_rows": 0,
+    "total_rows": 0,
+    "file_hash": "bf6d5fe68b3735db8819cc9fec0a23c8",
+    "completed": false,
+    "last_modified": "",
+    "batches_created": []
+  },
+  "Input/File_035.xlsx": {
+    "processed_rows": 0,
+    "total_rows": 0,
+    "file_hash": "bd1d883a4068e144a2b5e5d6332b8278",
+    "completed": false,
+    "last_modified": "",
+    "batches_created": []
+  },
+  "Input/File_054.xlsx": {
+    "processed_rows": 0,
+    "total_rows": 0,
+    "file_hash": "ce23e179f7da01687de79af556ad7db2",
+    "completed": false,
+    "last_modified": "",
+    "batches_created": []
+  },
+  "Input/File_029.xlsx": {
+    "processed_rows": 0,
+    "total_rows": 0,
+    "file_hash": "428a92e49979ffe032eb36cb64ef3a2c",
+    "completed": false,
+    "last_modified": "",
+    "batches_created": []
+  },
+  "Input/File_009.xlsx": {
+    "processed_rows": 0,
+    "total_rows": 0,
+    "file_hash": "8582a9663bea4ba10a10fcdb2314d3eb",
+    "completed": false,
+    "last_modified": "",
+    "batches_created": []
+  },
+  "Input/File_049.xlsx": {
+    "processed_rows": 0,
+    "total_rows": 0,
+    "file_hash": "91b0145cf7359084539c0993c9275083",
+    "completed": false,
+    "last_modified": "",
+    "batches_created": []
+  },
+  "Input/File_030.xlsx": {
+    "processed_rows": 0,
+    "total_rows": 0,
+    "file_hash": "e0feb816253c72e3d50556ebb6b597a7",
+    "completed": false,
+    "last_modified": "",
+    "batches_created": []
+  },
+  "Input/File_036.xlsx": {
+    "processed_rows": 0,
+    "total_rows": 0,
+    "file_hash": "1a1846acbe2fc0efdb3341c57b8be237",
+    "completed": false,
+    "last_modified": "",
+    "batches_created": []
+  },
+  "Input/File_010.xlsx": {
+    "processed_rows": 0,
+    "total_rows": 0,
+    "file_hash": "0c6c5d0a3b5b9a8259b5d794a870ea22",
+    "completed": false,
+    "last_modified": "",
+    "batches_created": []
+  },
+  "Input/File_053.xlsx": {
+    "processed_rows": 0,
+    "total_rows": 0,
+    "file_hash": "3dac8d439aa4986cc1dc3c0b68027db0",
+    "completed": false,
+    "last_modified": "",
+    "batches_created": []
+  },
+  "Input/File_031.xlsx": {
+    "processed_rows": 0,
+    "total_rows": 0,
+    "file_hash": "8b6921fe4aeaa4c8fa03676427bfcd31",
+    "completed": false,
+    "last_modified": "",
+    "batches_created": []
+  },
+  "Input/File_032.xlsx": {
+    "processed_rows": 0,
+    "total_rows": 0,
+    "file_hash": "a6c4bdb8441a3c084cf32642022fe4d6",
+    "completed": false,
+    "last_modified": "",
+    "batches_created": []
+  },
+  "Input/File_052.xlsx": {
+    "processed_rows": 0,
+    "total_rows": 0,
+    "file_hash": "1fd20ac466bea958d7b62f9925e648d7",
+    "completed": false,
+    "last_modified": "",
+    "batches_created": []
+  },
+  "Input/File_006.xlsx": {
+    "processed_rows": 0,
+    "total_rows": 0,
+    "file_hash": "c306c0c60af6a8a495e57c783396253c",
+    "completed": false,
+    "last_modified": "",
+    "batches_created": []
+  },
+  "Input/File_028.xlsx": {
+    "processed_rows": 0,
+    "total_rows": 0,
+    "file_hash": "0d53865f08f700ba2b524d9d3f583a4e",
+    "completed": false,
+    "last_modified": "",
+    "batches_created": []
+  },
+  "Input/File_020.xlsx": {
+    "processed_rows": 0,
+    "total_rows": 0,
+    "file_hash": "dd7a85e327d6f5587291e60edde238da",
+    "completed": false,
+    "last_modified": "",
+    "batches_created": []
+  },
+  "Input/File_048.xlsx": {
+    "processed_rows": 0,
+    "total_rows": 0,
+    "file_hash": "4350fc8125f0d63a5b48629c7964c6d1",
+    "completed": false,
+    "last_modified": "",
+    "batches_created": []
+  },
+  "Input/File_012.xlsx": {
+    "processed_rows": 0,
+    "total_rows": 0,
+    "file_hash": "f9ef0442b61a3a046d639acf0761c4dd",
+    "completed": false,
+    "last_modified": "",
+    "batches_created": []
+  },
+  "Input/File_016.xlsx": {
+    "processed_rows": 0,
+    "total_rows": 0,
+    "file_hash": "743c312c60dd6a4cda0a838e725fea0d",
+    "completed": false,
+    "last_modified": "",
+    "batches_created": []
+  },
+  "Input/File_042.xlsx": {
+    "processed_rows": 0,
+    "total_rows": 0,
+    "file_hash": "ba1144761c83172b09d45202dcab3c6f",
+    "completed": false,
+    "last_modified": "",
+    "batches_created": []
+  },
+  "Input/File_047.xlsx": {
+    "processed_rows": 0,
+    "total_rows": 0,
+    "file_hash": "3e23ac9c5dd515a107aa38c563cced06",
+    "completed": false,
+    "last_modified": "",
+    "batches_created": []
+  },
+  "Input/File_040.xlsx": {
+    "processed_rows": 0,
+    "total_rows": 0,
+    "file_hash": "5ae85fa8028fb3be8ad7b6775e0be13d",
+    "completed": false,
+    "last_modified": "",
+    "batches_created": []
+  },
+  "Input/File_034.xlsx": {
+    "processed_rows": 0,
+    "total_rows": 0,
+    "file_hash": "19a79eacac12e78daafc6cdfb857159f",
+    "completed": false,
+    "last_modified": "",
+    "batches_created": []
+  },
+  "Input/File_057.xlsx": {
+    "processed_rows": 0,
+    "total_rows": 0,
+    "file_hash": "b90d580431638b41870e09f5f8f216d5",
+    "completed": false,
+    "last_modified": "",
+    "batches_created": []
+  },
+  "Input/File_025.xlsx": {
+    "processed_rows": 0,
+    "total_rows": 0,
+    "file_hash": "aa01033b1d075b2f6ed46dc639c26484",
+    "completed": false,
+    "last_modified": "",
+    "batches_created": []
+  },
+  "Input/File_014.xlsx": {
+    "processed_rows": 0,
+    "total_rows": 0,
+    "file_hash": "88fb7d5d865ea342ef3ba018aab3f90b",
+    "completed": false,
+    "last_modified": "",
+    "batches_created": []
+  },
+  "Input/File_041.xlsx": {
+    "processed_rows": 0,
+    "total_rows": 0,
+    "file_hash": "32091b56008bf91f5bef54d31773f664",
+    "completed": false,
+    "last_modified": "",
+    "batches_created": []
+  },
+  "Input/File_011.xlsx": {
+    "processed_rows": 0,
+    "total_rows": 0,
+    "file_hash": "a962345682226ffaaafa31d0163a2e46",
+    "completed": false,
+    "last_modified": "",
+    "batches_created": []
+  },
+  "Input/File_045.xlsx": {
+    "processed_rows": 0,
+    "total_rows": 0,
+    "file_hash": "7c7c73da5ee5802a0bc63c1f3c2fcca4",
+    "completed": false,
+    "last_modified": "",
+    "batches_created": []
+  },
+  "Input/File_017.xlsx": {
+    "processed_rows": 0,
+    "total_rows": 0,
+    "file_hash": "93fea405bd0175b559f68310a3c709a4",
+    "completed": false,
+    "last_modified": "",
+    "batches_created": []
+  },
+  "_updated_at": "2026-12-22T05:26:02.515092"
+}
