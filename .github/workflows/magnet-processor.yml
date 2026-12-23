@@ -5,8 +5,14 @@ on:
   schedule:
     - cron: '*/6 * * * *'  # 每6分钟触发一次
   workflow_dispatch:
+    inputs:
+      retry_failed:
+        description: '重做 failed_rows 所在批次'
+        type: boolean
+        default: false
 
 # 推送输出文件需要写权限（不依赖仓库默认权限设置）
+# 注意：main 分支不能设置要求 PR 的分支保护，否则 bot 直推会失败
 permissions:
   contents: write
 
@@ -30,9 +36,12 @@ jobs:
 
     - name: 检查是否应该运行
       id: check_run
+      env:
+        INPUT_RETRY_FAILED: ${{ inputs.retry_failed }}
       run: |
         # 只有当 Input 里每个文件都已完成（且内容 hash 与进度记录一致），
         # 或读取失败且内容未变时才跳过；新加文件、文件内容变更都会正常运行。
+        # 手动触发并勾选 retry_failed 时强制运行。
         python3 - <<'PY'
         import hashlib
         import json
@@ -46,7 +55,9 @@ jobs:
                       if p.is_file() and p.suffix.lower() in {'.xlsx', '.xlsm', '.xls'}]
 
         should_run = bool(inputs)
-        if inputs:
+        if os.environ.get('INPUT_RETRY_FAILED') == 'true' and inputs:
+            should_run = True
+        elif inputs:
             try:
                 state = json.loads(Path('Output/.progress.json').read_text(encoding='utf-8'))
                 if not isinstance(state, dict):
@@ -105,8 +116,9 @@ jobs:
       env:
         MAX_RUN_TIME: 320            # 程序内部上限（分钟，全部文件合计）
         MAX_WORKERS: 4               # 跨行并行进程数（GitHub Actions 4 核）
-        SCREENSHOT_THREADS: 6        # 行内截图并行线程数（I/O 密集，可适当提高）
+        SCREENSHOT_THREADS: 4        # 行内截图并行线程数
         API_RATE_LIMIT: 4            # 官方限制 5，实际用 4 留冗余（GitHub Actions 是共享 IP）
+        RETRY_FAILED: ${{ inputs.retry_failed == true && '1' || '0' }}
 
     - name: 最终提交所有文件
       if: always() && steps.check_run.outputs.should_run == 'true'
@@ -114,6 +126,8 @@ jobs:
         git config --global user.name "github-actions[bot]"
         git config --global user.email "github-actions[bot]@users.noreply.github.com"
 
+        # -A 暂存批次文件的增删改（含旧批次删除），再强制 add 进度文件
+        git add -A -- ':(glob)Output/*.xlsx' || true
         git add -f Output/.progress.json || true
         git add -f Output/*.xlsx || true
 
