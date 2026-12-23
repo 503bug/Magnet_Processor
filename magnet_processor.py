@@ -14,6 +14,7 @@ import subprocess
 import threading
 import re
 import ipaddress
+import socket
 from concurrent.futures import (
     ProcessPoolExecutor, ThreadPoolExecutor, as_completed, TimeoutError as FutureTimeoutError,
 )
@@ -361,23 +362,63 @@ def get_magnet_info(magnet_link, deadline=None):
     return None, True
 
 
+def _ip_is_public(ip):
+    return not (ip.is_private or ip.is_loopback or ip.is_link_local
+                or ip.is_reserved or ip.is_multicast or ip.is_unspecified)
+
+
+_dns_cache = {}
+
+
+def _host_resolves_public(host):
+    """域名解析结果必须全部是公网 IP；解析失败返回 None（无法判定）。
+    注：requests 会再次解析，DNS rebinding 的 TOCTOU 无法完全消除，
+    这里挡住的是 API 直接返回内网域名/地址的常见情况。"""
+    if host in _dns_cache:
+        return _dns_cache[host]
+    try:
+        infos = socket.getaddrinfo(host, None)
+    except Exception:
+        return None
+    result = bool(infos)
+    for info in infos:
+        try:
+            ip = ipaddress.ip_address(info[4][0])
+        except Exception:
+            result = False
+            break
+        if not _ip_is_public(ip):
+            result = False
+            break
+    _dns_cache[host] = result
+    return result
+
+
 def _is_safe_image_url(url):
-    """只允许 http/https 公网地址，挡住 API 返回的内网/本机截图 URL（SSRF）。"""
+    """只允许 http/https 公网地址，挡住 API 返回的内网/本机截图 URL（SSRF）。
+    返回 True 安全 / False 不安全 / None 无法判定（DNS 解析失败，按临时失败处理）。
+    识别 IP 的变体写法：2130706433、0x7f000001、0177.0.0.1、127.1 等。"""
     try:
         parsed = urlparse(url)
     except Exception:
         return False
     if parsed.scheme not in ('http', 'https') or not parsed.hostname:
         return False
-    host = parsed.hostname.lower()
+    host = parsed.hostname.lower().rstrip('.')
     if host in ('localhost',) or host.endswith(('.local', '.internal', '.lan')):
         return False
     try:
-        ip = ipaddress.ip_address(host)
+        return _ip_is_public(ipaddress.ip_address(host))
     except ValueError:
-        return True  # 普通域名
-    return not (ip.is_private or ip.is_loopback or ip.is_link_local
-                or ip.is_reserved or ip.is_multicast or ip.is_unspecified)
+        pass
+    # 纯数字/十六进制形式的 IP 变体写法，inet_aton 能解析的都按 IP 判定
+    if re.fullmatch(r'0[xX][0-9a-fA-F]+|[0-9.]+', host):
+        try:
+            packed = socket.inet_aton(host)
+        except Exception:
+            return False
+        return _ip_is_public(ipaddress.ip_address(packed))
+    return _host_resolves_public(host)
 
 
 def download_and_convert_to_jpeg(url, quality=JPEG_QUALITY, max_retries=MAX_RETRIES,
@@ -389,7 +430,11 @@ def download_and_convert_to_jpeg(url, quality=JPEG_QUALITY, max_retries=MAX_RETR
     - P/LA/RGBA/CMYK 统一转 RGB，EXIF 方向校正
     - 内容非法是确定性失败，不重试；429/5xx/超时是临时失败
     """
-    if not _is_safe_image_url(url):
+    safe = _is_safe_image_url(url)
+    if safe is None:
+        print(f"    ⏸ 截图域名暂时无法解析，稍后重试: {str(url)[:120]}")
+        return None, True
+    if not safe:
         print(f"    ❌ 截图 URL 不安全或不支持，跳过: {str(url)[:120]}")
         return None, False
 
@@ -411,11 +456,20 @@ def download_and_convert_to_jpeg(url, quality=JPEG_QUALITY, max_retries=MAX_RETR
                     if not location:
                         return None, False
                     current_url = urljoin(current_url, location)
-                    if not _is_safe_image_url(current_url):
+                    safe = _is_safe_image_url(current_url)
+                    if safe is None:
+                        return None, True
+                    if not safe:
                         print(f"    ❌ 截图重定向到不安全地址，跳过: {current_url[:120]}")
                         return None, False
                     continue
                 break
+            else:
+                # 重定向次数耗尽仍是 3xx：按临时失败处理，不把重定向响应当图片
+                if resp is not None:
+                    resp.close()
+                print("    ⏸ 图片重定向次数过多，稍后重试")
+                return None, True
 
             with resp:
                 if resp.status_code == 429:
@@ -465,18 +519,24 @@ def download_and_convert_to_jpeg(url, quality=JPEG_QUALITY, max_retries=MAX_RETR
                         out_file.write(chunk)
 
             try:
-                img = PILImage.open(download_path)
-                if img.width * img.height > MAX_IMAGE_PIXELS:
-                    print(f"    ❌ 图片像素过大 ({img.width}x{img.height})，跳过")
-                    return None, False
-                img.load()
-                img = ImageOps.exif_transpose(img)
+                with PILImage.open(download_path) as opened:
+                    if opened.width * opened.height > MAX_IMAGE_PIXELS:
+                        print(f"    ❌ 图片像素过大 ({opened.width}x{opened.height})，跳过")
+                        return None, False
+                    opened.load()
+                    # exif_transpose 返回新图；先关原图再删文件，Windows 下才不会占用
+                    img = ImageOps.exif_transpose(opened)
+                    if img is opened:
+                        img = opened.copy()
             except (UnidentifiedImageError, PILImage.DecompressionBombError) as e:
                 print(f"    ❌ 图片内容非法（不可重试）: {e}")
                 return None, False
             finally:
                 if download_path and os.path.exists(download_path):
-                    os.unlink(download_path)
+                    try:
+                        os.unlink(download_path)
+                    except OSError:
+                        pass
                     download_path = None
 
             if img.mode in ('RGBA', 'LA') or (img.mode == 'P' and 'transparency' in img.info):
@@ -491,6 +551,7 @@ def download_and_convert_to_jpeg(url, quality=JPEG_QUALITY, max_retries=MAX_RETR
             os.close(fd)
             try:
                 img.save(tmp_path, format='JPEG', quality=quality)
+                img.close()
             except Exception:
                 try:
                     os.unlink(tmp_path)
@@ -948,12 +1009,20 @@ def get_unprocessed_files(input_dir, output_dir, progress_manager):
     """
     all_files = sorted(get_excel_files(input_dir), key=_natural_sort_key)
 
-    # 清理已删除输入文件的残留
+    # 清理已删除输入文件的残留。保护：若残留条目占已知文件一半以上，
+    # 更像是 Input 不完整（本地移动/只放了部分文件），跳过清理防误删；
+    # 确认要清理时设环境变量 FORCE_STALE_CLEANUP=1。
     if all_files:
         current_keys = {str(f) for f in all_files}
         current_stems = {f.stem for f in all_files}
         stale_keys = [k for k in list(progress_manager.state)
                       if not k.startswith('_') and k not in current_keys]
+        known = len([k for k in progress_manager.state if not k.startswith('_')])
+        if stale_keys and os.environ.get('FORCE_STALE_CLEANUP') != '1' \
+                and len(stale_keys) > max(2, known // 2):
+            print(f"  ⚠️ 有 {len(stale_keys)}/{known} 个进度条目的输入文件不在 Input 中，"
+                  f"疑似 Input 不完整，跳过残留清理（确认清理设 FORCE_STALE_CLEANUP=1）")
+            stale_keys = []
         for key in stale_keys:
             stale_state = progress_manager.state.get(key) or {}
             base = stale_state.get('base_name') or Path(key).stem
@@ -968,20 +1037,34 @@ def get_unprocessed_files(input_dir, output_dir, progress_manager):
     for f in all_files:
         stem_counts[f.stem] = stem_counts.get(f.stem, 0) + 1
 
-    unprocessed = []
-    dirty = False
-    used_bases = set()
+    # 两遍分配输出命名：先为所有文件预留其已存 base_name，
+    # 再给其余文件分配计算名并避开预留名，避免后面的计算名撞上前面的沿用名
+    assigned_bases = {}
+    reserved = set()
     for file_path in all_files:
+        stored_base = progress_manager.peek_file_state(file_path).get('base_name') or ''
+        if stored_base and stored_base not in reserved:
+            assigned_bases[file_path] = stored_base
+            reserved.add(stored_base)
+    for file_path in all_files:
+        if file_path in assigned_bases:
+            continue
         computed_base = file_path.stem
         if stem_counts[computed_base] > 1:
             computed_base = f"{computed_base}_{file_path.suffix.lower().lstrip('.')}"
+        base_name = computed_base
+        suffix = 2
+        while base_name in reserved:
+            base_name = f"{computed_base}_{suffix}"
+            suffix += 1
+        assigned_bases[file_path] = base_name
+        reserved.add(base_name)
+
+    unprocessed = []
+    dirty = False
+    for file_path in all_files:
+        base_name = assigned_bases[file_path]
         stored_base = progress_manager.peek_file_state(file_path).get('base_name') or ''
-        # 优先沿用已存命名（同名文件增减时不换名），除非与其它文件冲突
-        if stored_base and stored_base not in used_bases:
-            base_name = stored_base
-        else:
-            base_name = computed_base
-        used_bases.add(base_name)
         if stored_base != base_name:
             progress_manager.get_file_state(file_path)['base_name'] = base_name
             dirty = True
@@ -1041,7 +1124,12 @@ def prepare_retry_failed(input_dir, output_dir, progress_manager):
         batch_size = state.get('batch_size') or BATCH_SIZE
         if failed_batches:
             first_failed = min(failed_batches)
-            state['processed_rows'] = (first_failed - 1) * batch_size
+            starts = state.get('failed_batch_starts') or {}
+            if str(first_failed) in starts:
+                state['processed_rows'] = starts[str(first_failed)]
+            else:
+                # 旧进度没有精确记录时才估算
+                state['processed_rows'] = (first_failed - 1) * batch_size
             state['batches_created'] = [b for b in state.get('batches_created', [])
                                         if b < first_failed]
             _delete_old_batches(output_dir, base_name, from_batch=first_failed)
@@ -1054,6 +1142,7 @@ def prepare_retry_failed(input_dir, output_dir, progress_manager):
         state['completed'] = False
         state['failed_rows'] = []
         state['failed_batches'] = []
+        state['failed_batch_starts'] = {}
         state['blocked_runs'] = 0
         changed = True
     if changed:
@@ -1114,7 +1203,7 @@ def save_batch_to_file(batch_data, headers, batch_num, output_dir, base_name):
                                  screenshot_start_col + i, DEFAULT_COL_WIDTH)
 
         for col_idx, header in enumerate(headers):
-            worksheet.write_string(0, col_idx, str(header))
+            worksheet.write_string(0, col_idx, str(header)[:32767])
         for i in range(max_screenshots):
             worksheet.write_string(0, screenshot_start_col + i, f"截图{i + 1}")
 
@@ -1185,34 +1274,97 @@ def _clone_result(template, cell_text, row_num, extra):
     return result
 
 
-class ResultCache:
-    """本次运行内的磁力结果缓存：相同链接跨行/跨批/跨文件只查一次 API。"""
+CACHE_MAX_ENTRIES = _env_int('CACHE_MAX_ENTRIES', 300, 0, 100000)
+CACHE_MAX_BYTES = _env_int('CACHE_MAX_MB', 512, 0, 102400) * 1024 * 1024
 
-    def __init__(self):
+
+class ResultCache:
+    """本次运行内的磁力结果缓存：相同链接跨行/跨批/跨文件只查一次 API。
+    有条目数与总字节上限，超限按 FIFO 淘汰最旧条目并删其截图副本，
+    避免一轮运行把缓存目录涨到 GB 级。"""
+
+    def __init__(self, max_entries=None, max_bytes=None):
         self.entries = {}
+        self.sizes = {}
+        self.total_bytes = 0
+        self.counter = 0
+        self.max_entries = CACHE_MAX_ENTRIES if max_entries is None else max_entries
+        self.max_bytes = CACHE_MAX_BYTES if max_bytes is None else max_bytes
         self.cache_dir = Path(tempfile.mkdtemp(prefix='magnet-cache-'))
 
     def get(self, key):
         return self.entries.get(key) if key else None
 
+    def _evict_oldest(self):
+        key = next(iter(self.entries))
+        entry = self.entries.pop(key)
+        self.total_bytes -= self.sizes.pop(key, 0)
+        for path in entry.get('temp_files') or []:
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+
     def store(self, result):
         key = result.get('magnet_key')
-        if not key or key in self.entries:
+        if not key or key in self.entries or self.max_entries == 0:
             return
         if result['status'] not in ('ok', 'error_permanent'):
             return
         stored = dict(result)
         copied = []
+        size = 0
+        self.counter += 1
         for path in result.get('temp_files') or []:
             if path and os.path.exists(path):
-                dest = self.cache_dir / f"{len(self.entries)}_{len(copied)}.jpg"
+                dest = self.cache_dir / f"{self.counter}_{len(copied)}.jpg"
                 shutil.copyfile(path, dest)
                 copied.append(str(dest))
+                size += dest.stat().st_size
         stored['temp_files'] = copied
         self.entries[key] = stored
+        self.sizes[key] = size
+        self.total_bytes += size
+        while len(self.entries) > self.max_entries or \
+                (self.max_bytes and self.total_bytes > self.max_bytes
+                 and len(self.entries) > 1):
+            self._evict_oldest()
 
     def close(self):
         shutil.rmtree(self.cache_dir, ignore_errors=True)
+
+
+def _terminate_executor(executor):
+    """批次超时后终止仍在跑的 worker 进程，避免它们在后台继续发 API 请求。
+    用私有属性拿进程表，失败就退回 shutdown(wait=False)。"""
+    try:
+        processes = list(getattr(executor, '_processes', {}).values())
+    except Exception:
+        processes = []
+    for proc in processes:
+        try:
+            if proc.is_alive():
+                proc.terminate()
+        except Exception:
+            pass
+    try:
+        executor.shutdown(wait=False, cancel_futures=True)
+    except Exception:
+        pass
+
+
+def _batch_api_calls(batch, cache):
+    """估算一批真正需要查 API 的次数：扣掉缓存命中和批内重复。"""
+    seen = set()
+    calls = 0
+    for _row_num, cell_text, _extra in batch:
+        key = magnet_key(cell_text)
+        if key:
+            if key in seen or (cache and cache.get(key) is not None):
+                continue
+            seen.add(key)
+        calls += 1
+    return calls
 
 
 def _run_batch(executor, batch, deadline, cache):
@@ -1282,7 +1434,9 @@ def _run_batch(executor, batch, deadline, cache):
                         'status': 'error_transient', 'extra': [],
                     }
         except FutureTimeoutError:
-            print("  ⚠️ 批次等待超时，未完成行按临时失败处理")
+            print("  ⚠️ 批次等待超时，未完成行按临时失败处理，终止残留 worker")
+            pool_broken = True
+            _terminate_executor(executor)
             for future, (row_num, cell_text) in future_to_row.items():
                 if row_num not in submitted_results:
                     future.cancel()
@@ -1384,7 +1538,7 @@ def process_single_file(file_path, base_name, output_dir, progress_manager,
             batch = rows_to_process[batch_start:batch_start + BATCH_SIZE]
 
             remaining = deadline - time.time()
-            estimated_batch_seconds = len(batch) / API_RATE_LIMIT * 60 * 1.2 + 60
+            estimated_batch_seconds = _batch_api_calls(batch, cache) / API_RATE_LIMIT * 60 * 1.2 + 60
             already_processed = run_processed + processed_count
             if remaining <= 0 or (already_processed > 0
                                   and remaining < estimated_batch_seconds):
@@ -1447,6 +1601,9 @@ def process_single_file(file_path, base_name, output_dir, progress_manager,
                         state['failed_rows'].append(n)
                 if batch_num not in state['failed_batches']:
                     state['failed_batches'].append(batch_num)
+                # 记录失败批次的精确起始下标，--retry-failed 回退不用估算
+                starts = state.setdefault('failed_batch_starts', {})
+                starts[str(batch_num)] = start_row + batch_start
                 print(f"  ⚠️ 连续 {MAX_BLOCKED_RUNS} 次运行被临时失败挡住，"
                       f"以下行记 Error/缺图并推进（可用 --retry-failed 重做）: {failed_row_nums}")
                 progress_manager.save_state()

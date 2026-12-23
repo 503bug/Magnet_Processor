@@ -6,6 +6,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -207,7 +208,7 @@ class MagnetProcessorTest(unittest.TestCase):
         self.assertFalse(mp._is_safe_image_url('http://192.168.1.1/x.jpg'))
         self.assertFalse(mp._is_safe_image_url('file:///etc/passwd'))
         self.assertFalse(mp._is_safe_image_url('http://localhost/x.jpg'))
-        self.assertTrue(mp._is_safe_image_url('https://cdn.example.com/x.jpg'))
+        self.assertTrue(mp._is_safe_image_url('https://93.184.216.34/x.jpg'))
         path, transient = mp.download_and_convert_to_jpeg('http://127.0.0.1/x.jpg')
         self.assertIsNone(path)
         self.assertFalse(transient)
@@ -301,3 +302,123 @@ class MagnetProcessorTest(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+def make_xlsx_at(path, hash40):
+    wb = Workbook()
+    ws = wb.active
+    ws.append(['链接'])
+    ws.append(['magnet:?xt=urn:btih:' + hash40])
+    wb.save(path)
+
+
+class Round3FixTests(unittest.TestCase):
+    def test_safe_url_ip_variants_blocked(self):
+        for url in ('http://2130706433/x.jpg', 'http://0x7f000001/x.jpg',
+                    'http://0177.0.0.1/x.jpg', 'http://127.1/x.jpg',
+                    'http://2852039166/x.jpg', 'http://localhost./x.jpg'):
+            self.assertFalse(mp._is_safe_image_url(url), url)
+
+    def test_safe_url_domain_resolving_private_blocked(self):
+        with mock.patch.object(mp.socket, 'getaddrinfo',
+                               return_value=[(2, 1, 6, '', ('10.0.0.5', 80))]):
+            mp._dns_cache.pop('evil.example.com', None)
+            self.assertFalse(mp._is_safe_image_url('http://evil.example.com/x.jpg'))
+
+    def test_safe_url_dns_failure_is_unknown(self):
+        with mock.patch.object(mp.socket, 'getaddrinfo', side_effect=OSError):
+            self.assertIsNone(mp._is_safe_image_url('http://nope.example.com/x.jpg'))
+
+    def test_redirect_exhaustion_is_transient(self):
+        resp = mock.Mock(status_code=302, headers={'Location': 'https://93.184.216.34/x.jpg'})
+        with mock.patch.object(mp.requests, 'get', return_value=resp), \
+                mock.patch.object(mp, '_is_safe_image_url', return_value=True):
+            path, transient = mp.download_and_convert_to_jpeg('https://93.184.216.34/a.jpg')
+        self.assertIsNone(path)
+        self.assertTrue(transient)
+
+    def test_cache_fifo_eviction(self):
+        cache = mp.ResultCache(max_entries=2, max_bytes=0)
+        try:
+            for i in range(3):
+                cache.store({'magnet_key': f'k{i}', 'status': 'ok', 'temp_files': []})
+            self.assertEqual(list(cache.entries), ['k1', 'k2'])
+        finally:
+            cache.close()
+
+    def test_cache_byte_cap_eviction(self):
+        cache = mp.ResultCache(max_entries=100, max_bytes=10)
+        try:
+            with tempfile.NamedTemporaryFile(suffix='.jpg', delete=False) as f:
+                f.write(b'x' * 100)
+                src = f.name
+            cache.store({'magnet_key': 'a', 'status': 'ok', 'temp_files': [src]})
+            cache.store({'magnet_key': 'b', 'status': 'ok', 'temp_files': [src]})
+            self.assertEqual(list(cache.entries), ['b'])
+            os.unlink(src)
+        finally:
+            cache.close()
+
+    def test_batch_api_calls_dedup_and_cache(self):
+        link = 'magnet:?xt=urn:btih:' + 'a' * 40
+        batch = [(2, link, []), (3, link, []), (4, 'magnet:?xt=urn:btih:' + 'b' * 40, [])]
+        cache = mp.ResultCache()
+        try:
+            self.assertEqual(mp._batch_api_calls(batch, cache), 2)
+            cache.store({'magnet_key': mp.magnet_key(link), 'status': 'ok', 'temp_files': []})
+            self.assertEqual(mp._batch_api_calls(batch, cache), 1)
+        finally:
+            cache.close()
+
+    def test_retry_failed_uses_recorded_start(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            (tmp / 'Input').mkdir()
+            (tmp / 'Output').mkdir()
+            pm = mp.ProgressManager(tmp / 'Input', tmp / 'Output')
+            key = str(tmp / 'Input' / 'A.xlsx')
+            pm.state[key] = {'base_name': 'A', 'failed_rows': [120],
+                             'failed_batches': [3], 'failed_batch_starts': {'3': 87},
+                             'batch_size': 50, 'batches_created': [1, 2, 3],
+                             'processed_rows': 150, 'completed': True}
+            mp.prepare_retry_failed(tmp / 'Input', tmp / 'Output', pm)
+            self.assertEqual(pm.state[key]['processed_rows'], 87)
+            self.assertEqual(pm.state[key]['batches_created'], [1, 2])
+
+    def test_stale_cleanup_skipped_when_input_incomplete(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            (tmp / 'Input').mkdir()
+            (tmp / 'Output').mkdir()
+            make_xlsx_at(tmp / 'Input' / 'A.xlsx', 'a' * 40)
+            pm = mp.ProgressManager(tmp / 'Input', tmp / 'Output')
+            for name in ('B', 'C', 'D'):
+                pm.state[str(tmp / 'Input' / f'{name}.xlsx')] = {'base_name': name}
+                (tmp / 'Output' / f'0001_{name}.xlsx').write_bytes(b'x')
+            mp.get_unprocessed_files(tmp / 'Input', tmp / 'Output', pm)
+            # 3/3 残留疑似 Input 不完整：条目和批次都保留
+            self.assertEqual(len([k for k in pm.state if not k.startswith('_')]), 4)
+            self.assertTrue((tmp / 'Output' / '0001_B.xlsx').exists())
+
+    def test_base_name_reservation_avoids_collision(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            (tmp / 'Input').mkdir()
+            (tmp / 'Output').mkdir()
+            make_xlsx_at(tmp / 'Input' / 'A.xlsx', 'a' * 40)
+            make_xlsx_at(tmp / 'Input' / 'B.xlsx', 'b' * 40)
+            pm = mp.ProgressManager(tmp / 'Input', tmp / 'Output')
+            # A 沿用旧名 B；B 的计算名也是 B，必须避开
+            pm.state[str(tmp / 'Input' / 'A.xlsx')] = {'base_name': 'B'}
+            result = dict((p.name, base) for p, base in
+                          mp.get_unprocessed_files(tmp / 'Input', tmp / 'Output', pm))
+            self.assertEqual(result['A.xlsx'], 'B')
+            self.assertNotEqual(result['B.xlsx'], 'B')
+
+    def test_long_header_truncated(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            results = [{'magnet': 'm', 'name': 'n', 'count': 1, 'size': '1KB',
+                        'screenshots': [], 'temp_files': [], 'row_num': 2,
+                        'status': 'ok', 'extra': []}]
+            name = mp.save_batch_to_file(results, ['磁力链接', 'x' * 40000], 1, Path(tmp), 'A')
+            self.assertTrue((Path(tmp) / name).exists())
