@@ -6,6 +6,10 @@ on:
     - cron: '*/6 * * * *'  # 每6分钟触发一次
   workflow_dispatch:
 
+# 推送输出文件需要写权限（不依赖仓库默认权限设置）
+permissions:
+  contents: write
+
 # ========== 强制串行执行 ==========
 concurrency:
   group: magnet-processor-group
@@ -27,41 +31,49 @@ jobs:
     - name: 检查是否应该运行
       id: check_run
       run: |
-        # 检查是否有输入文件
-        if [ ! -d "Input" ] || [ -z "$(ls -A Input/*.xlsx 2>/dev/null)" ]; then
-          echo "没有输入文件，跳过运行"
-          echo "should_run=false" >> $GITHUB_OUTPUT
-          exit 0
-        fi
+        # 只有当 Input 里每个文件都已完成（且内容 hash 与进度记录一致），
+        # 或读取失败且内容未变时才跳过；新加文件、文件内容变更都会正常运行。
+        python3 - <<'PY'
+        import hashlib
+        import json
+        import os
+        from pathlib import Path
 
-        # 检查进度文件，判断是否所有文件都已处理完成
-        if [ -f "Output/.progress.json" ]; then
-          COMPLETED=$(jq -r '[to_entries[] | select(.key | startswith("_") | not) | select(.value.completed == true)] | length' Output/.progress.json 2>/dev/null || echo 0)
-          TOTAL=$(jq -r '[to_entries[] | select(.key | startswith("_") | not)] | length' Output/.progress.json 2>/dev/null || echo 0)
+        input_dir = Path('Input')
+        inputs = []
+        if input_dir.is_dir():
+            inputs = [p for p in input_dir.iterdir()
+                      if p.is_file() and p.suffix.lower() in {'.xlsx', '.xlsm', '.xls'}]
 
-          if [ "$TOTAL" -gt 0 ] && [ "$COMPLETED" -eq "$TOTAL" ]; then
-            echo "所有文件已处理完成，跳过运行"
-            echo "should_run=false" >> $GITHUB_OUTPUT
-            exit 0
-          fi
+        should_run = bool(inputs)
+        if inputs:
+            try:
+                state = json.loads(Path('Output/.progress.json').read_text(encoding='utf-8'))
+                if not isinstance(state, dict):
+                    state = {}
+            except Exception:
+                state = {}
 
-          # 检查上次运行时间，避免冲突
-          LAST_RUN=$(jq -r '._updated_at // empty' Output/.progress.json 2>/dev/null)
-          if [ -n "$LAST_RUN" ]; then
-            LAST_RUN_EPOCH=$(date -d "$LAST_RUN" +%s 2>/dev/null || echo 0)
-            CURRENT_EPOCH=$(date +%s)
-            DIFF=$((CURRENT_EPOCH - LAST_RUN_EPOCH))
+            def file_done(path):
+                entry = state.get(str(path)) or {}
+                if not isinstance(entry, dict):
+                    return False
+                file_hash = hashlib.md5(path.read_bytes()).hexdigest()
+                if entry.get('read_error_hash') == file_hash:
+                    return True
+                if not entry.get('completed'):
+                    return False
+                # 旧版进度没有 file_hash：视为已完成，Python 主程序会补记 hash
+                stored = entry.get('file_hash') or ''
+                return not stored or stored == file_hash
 
-            # 如果距离上次运行少于5分钟，跳过（避免并发）
-            if [ $DIFF -lt 300 ]; then
-              echo "距离上次运行不到5分钟，跳过"
-              echo "should_run=false" >> $GITHUB_OUTPUT
-              exit 0
-            fi
-          fi
-        fi
+            if all(file_done(p) for p in inputs):
+                should_run = False
 
-        echo "should_run=true" >> $GITHUB_OUTPUT
+        print('should_run=' + ('true' if should_run else 'false'))
+        with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as f:
+            f.write('should_run=' + ('true' if should_run else 'false') + '\n')
+        PY
 
     - name: 设置 Python
       if: steps.check_run.outputs.should_run == 'true'
@@ -74,28 +86,24 @@ jobs:
       if: steps.check_run.outputs.should_run == 'true'
       run: |
         python -m pip install --upgrade pip
-        pip install requests openpyxl xlsxwriter Pillow jq
-
-    - name: 创建目录
-      if: steps.check_run.outputs.should_run == 'true'
-      run: |
-        mkdir -p Input
-        mkdir -p Output
+        pip install -r requirements.txt
 
     - name: 运行处理程序（跨行多进程 + 行内多线程 + 全局限速 + 阶段性保存）
       if: steps.check_run.outputs.should_run == 'true'
       run: |
-        timeout 6h python magnet_processor.py || {
+        # MAX_RUN_TIME=320 分钟为程序内部上限；timeout 335m 兜底，
+        # 两者都小于 job 的 360 分钟，给最终提交和上传 Artifacts 留时间。
+        timeout 335m python magnet_processor.py || {
           EXIT_CODE=$?
           if [ $EXIT_CODE -eq 124 ]; then
-            echo "运行超时（6小时），正常停止"
+            echo "运行超时（335分钟），正常停止"
           else
             echo "程序异常退出，退出码: $EXIT_CODE"
             exit $EXIT_CODE
           fi
         }
       env:
-        MAX_RUN_TIME: 350            # 与脚本内部一致（分钟）
+        MAX_RUN_TIME: 320            # 程序内部上限（分钟，全部文件合计）
         MAX_WORKERS: 4               # 跨行并行进程数（GitHub Actions 4 核）
         SCREENSHOT_THREADS: 6        # 行内截图并行线程数（I/O 密集，可适当提高）
         API_RATE_LIMIT: 4            # 官方限制 5，实际用 4 留冗余（GitHub Actions 是共享 IP）
@@ -109,10 +117,28 @@ jobs:
         git add -f Output/.progress.json || true
         git add -f Output/*.xlsx || true
 
-        git diff --staged --quiet || {
-          git commit -m "最终提交所有输出文件 [skip ci]"
-          git push
-        }
+        if git diff --staged --quiet; then
+          echo "无变更，跳过最终提交"
+          exit 0
+        fi
+
+        git commit -m "最终提交所有输出文件 [skip ci]"
+
+        for i in 1 2 3; do
+          if git push; then
+            echo "最终提交推送成功"
+            exit 0
+          fi
+          echo "push 失败 ($i/3)，尝试 pull --rebase 后重试"
+          if ! git pull --rebase; then
+            git rebase --abort || true
+            break
+          fi
+          sleep 2
+        done
+
+        echo "::error::最终 push 失败，输出保留在 Artifacts 中，未推送批次将在下次运行重做"
+        exit 1
 
     - name: 上传输出文件到 Artifacts
       if: always() && steps.check_run.outputs.should_run == 'true'
