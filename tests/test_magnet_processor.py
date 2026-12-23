@@ -172,6 +172,7 @@ class MagnetProcessorTest(unittest.TestCase):
         self.assertEqual(calls['n'], 1)
 
     def test_duplicate_magnet_queried_once(self):
+        mp.FILE_ROWS = 2000  # 同一分段内去重（定稿清缓存后跨段会重查，见 CacheClearTests）
         f = self.make_xlsx('A.xlsx', ['magnet:?xt=urn:btih:SAME&dn=x',
                                       'magnet:?xt=urn:btih:same&dn=y',
                                       'magnet:?xt=urn:btih:SAME'])
@@ -529,3 +530,20 @@ class OptimizationTests(unittest.TestCase):
                 self.assertEqual(results[0]['name'], 'M')
             finally:
                 c2.close()
+
+
+class CacheClearTests(unittest.TestCase):
+    def test_clear_empties_persistent_and_memory(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cache_file = Path(tmp) / '.result-cache.json'
+            c = mp.ResultCache(cache_file=cache_file)
+            c.store({'magnet_key': 'btih:' + 'b' * 40, 'status': 'ok',
+                     'name': 'M', 'count': 1, 'size': '1 GB',
+                     'screenshots': [], 'temp_files': []})
+            c.save()
+            self.assertEqual(len(json.loads(cache_file.read_text())), 1)
+            c.clear()
+            self.assertEqual(c.persistent, {})
+            self.assertEqual(c.entries, {})
+            self.assertEqual(json.loads(cache_file.read_text()), {})
+            c.close()

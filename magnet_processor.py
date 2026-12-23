@@ -1388,6 +1388,19 @@ class ResultCache:
     def get_persistent(self, key):
         return self.persistent.get(key) if key else None
 
+    def clear(self):
+        """清空全部缓存（内存+持久）。每个 2000 行文件定稿后调用，
+        防止缓存 JSON 随总行数无限增长、每 25 分钟提交一次撑大仓库历史。
+        代价：跨分段/跨文件的重复链接会重新调用 API。"""
+        n = len(self.persistent)
+        while self.entries:
+            self._evict_oldest()
+        self.persistent.clear()
+        self._persistent_dirty = True
+        self.save()
+        if n:
+            print(f"  🧹 已清理缓存 {n} 条（2000 行文件定稿后）")
+
     def save(self):
         if not self.cache_file or not self._persistent_dirty:
             return
@@ -1853,6 +1866,8 @@ def process_single_file(file_path, base_name, output_dir, progress_manager,
             state['last_modified'] = datetime.now().isoformat()
             progress_manager.save_state()
             print(f"  💾 已定稿 {finalized}/{total_rows} 行 -> {filename}")
+            if cache:
+                cache.clear()
             git_commit_files(output_dir, filename)
 
     try:
