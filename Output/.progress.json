@@ -1,0 +1,17 @@
+{
+  "Input/File_001.xlsx": {
+    "processed_rows": 0,
+    "total_rows": 0,
+    "file_hash": "1681573e60182c1fe22675b6428f6a02",
+    "completed": false,
+    "last_modified": "",
+    "batches_created": [],
+    "next_index": 0,
+    "failed_rows": [],
+    "failed_batches": [],
+    "failed_batch_starts": {},
+    "read_error_hash": "",
+    "base_name": "File_001"
+  },
+  "_updated_at": "2026-12-23T15:01:15.520743"
+}
