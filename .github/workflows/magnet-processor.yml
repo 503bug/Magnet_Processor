@@ -146,7 +146,7 @@ jobs:
             exit 0
           fi
           echo "push 失败 ($i/3)，尝试 pull --rebase 后重试"
-        git fetch --unshallow || true
+          git fetch --unshallow || true
           if ! git pull --rebase; then
             git rebase --abort || true
             break
