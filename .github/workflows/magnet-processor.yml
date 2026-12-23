@@ -32,7 +32,7 @@ jobs:
       uses: actions/checkout@v4
       with:
         persist-credentials: true
-        fetch-depth: 0
+        fetch-depth: 1   # 浅克隆加速（全历史 checkout 曾占 10 分钟）；push 被拒时脚本会 unshallow 后 rebase
 
     - name: 检查是否应该运行
       id: check_run
@@ -130,6 +130,7 @@ jobs:
         git add -A -- ':(glob)Output/*.xlsx' || true
         git add -A -f -- Output/.checkpoint || true
         git add -f Output/.progress.json || true
+        git add -f Output/.result-cache.json || true
         git add -f Output/*.xlsx || true
 
         if git diff --staged --quiet; then
@@ -145,6 +146,7 @@ jobs:
             exit 0
           fi
           echo "push 失败 ($i/3)，尝试 pull --rebase 后重试"
+        git fetch --unshallow || true
           if ! git pull --rebase; then
             git rebase --abort || true
             break
