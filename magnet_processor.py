@@ -56,11 +56,12 @@ CHUNK_SIZE = 100                # 每处理 100 行保存一次检查点（断�
 FILE_ROWS = 2000                # 每 2000 行保存一个输出 Excel 文件
 BATCH_SIZE = CHUNK_SIZE         # 兼容旧引用
 MAX_RETRIES = 5                 # 图片下载重试次数
-API_MAX_RETRIES = 8             # API 请求重试次数（比图片更多，因为 429 是常态）
+API_MAX_RETRIES = 3             # API 单轮内重试次数（少重试省配额，失败靠下一轮逐行重试）
 TIMEOUT = 20                    # 请求读超时（秒）
 DEFAULT_COL_WIDTH = 80          # 截图列宽（字符数）
 DEFAULT_ROW_HEIGHT = 274        # 截图行高（磅）
-JPEG_QUALITY = 85               # JPEG 压缩质量
+JPEG_QUALITY = 80               # JPEG 压缩质量
+SCREENSHOT_MAX_PX = (565, 365)  # 截图入库前等比缩到单元格框内，控制 Excel/仓库体积
 MAX_RUN_TIME = _env_int('MAX_RUN_TIME', 320, 1, 24 * 60)  # 单次最大运行时间（分钟，全部文件合计）
 
 # ========== 并行 & 限速配置 ==========
@@ -291,6 +292,9 @@ def get_magnet_info(magnet_link, deadline=None):
                 last_error = "HTTP 429"
                 if not last_attempt:
                     wait = min(API_BACKOFF_429_BASE * (2 ** attempt), API_BACKOFF_429_MAX)
+                    retry_after = resp.headers.get('Retry-After')
+                    if retry_after and retry_after.isdigit():
+                        wait = max(wait, min(int(retry_after), 300))
                     print(f"    ⏸ API 429 限速，等待 {wait}s 后重试 ({attempt + 1}/{API_MAX_RETRIES})")
                     if not _sleep_until(wait, deadline):
                         return None, True
@@ -555,10 +559,12 @@ def download_and_convert_to_jpeg(url, quality=JPEG_QUALITY, max_retries=MAX_RETR
             elif img.mode != 'RGB':
                 img = img.convert('RGB')
 
+            # 入库前缩到单元格框大小：2000 行文件若嵌原图会超 GitHub 100MB 上限
+            img.thumbnail(SCREENSHOT_MAX_PX, PILImage.LANCZOS)
             fd, tmp_path = tempfile.mkstemp(suffix='.jpg')
             os.close(fd)
             try:
-                img.save(tmp_path, format='JPEG', quality=quality)
+                img.save(tmp_path, format='JPEG', quality=quality, optimize=True)
                 img.close()
             except Exception:
                 try:
@@ -650,7 +656,7 @@ def git_commit_files(output_dir, batch_filename=None):
                        check=False, capture_output=True)
         subprocess.run(['git', 'add', '-A', '-f', '--', str(output_dir / '.checkpoint')],
                        check=False, capture_output=True)
-        paths = [output_dir / '.progress.json']
+        paths = [output_dir / '.progress.json', output_dir / '.result-cache.json']
         if batch_filename:
             paths.append(output_dir / batch_filename)
         for path in paths:
@@ -680,6 +686,9 @@ def git_commit_files(output_dir, batch_filename=None):
                 return True
             print(f"  ⚠️ Git push 失败 ({attempt + 1}/3): {push_result.stderr.strip()[:200]}")
             if attempt < 2:
+                # 浅克隆时先补全历史再 rebase，避免 unrelated histories
+                subprocess.run(['git', 'fetch', '--unshallow'],
+                               check=False, capture_output=True)
                 rebase = subprocess.run(['git', 'pull', '--rebase'],
                                         capture_output=True, text=True)
                 if rebase.returncode != 0:
@@ -1213,7 +1222,7 @@ def _write_cell(worksheet, row, col, value, date_format=None):
 
 
 # 截图单元格显示框：列宽 80 字符 ≈ 565px，行高 274pt ≈ 365px
-_SCREENSHOT_BOX_PX = (565, 365)
+_SCREENSHOT_BOX_PX = SCREENSHOT_MAX_PX
 
 
 def save_batch_to_file(batch_data, headers, batch_num, output_dir, base_name):
@@ -1328,7 +1337,7 @@ class ResultCache:
     有条目数与总字节上限，超限按 FIFO 淘汰最旧条目并删其截图副本，
     避免一轮运行把缓存目录涨到 GB 级。"""
 
-    def __init__(self, max_entries=None, max_bytes=None):
+    def __init__(self, max_entries=None, max_bytes=None, cache_file=None):
         self.entries = {}
         self.sizes = {}
         self.total_bytes = 0
@@ -1336,9 +1345,44 @@ class ResultCache:
         self.max_entries = CACHE_MAX_ENTRIES if max_entries is None else max_entries
         self.max_bytes = CACHE_MAX_BYTES if max_bytes is None else max_bytes
         self.cache_dir = Path(tempfile.mkdtemp(prefix='magnet-cache-'))
+        # 跨运行持久缓存：hash -> 名称/数量/大小/截图URL（不存图片本身）。
+        # 上万条时重复链接跨文件/跨轮次不再重复调用 API；无此资源缓存 30 天。
+        self.cache_file = Path(cache_file) if cache_file else None
+        self.persistent = {}
+        self._persistent_dirty = False
+        if self.cache_file and self.cache_file.exists():
+            try:
+                data = json.loads(self.cache_file.read_text(encoding='utf-8'))
+                if isinstance(data, dict):
+                    now = time.time()
+                    self.persistent = {
+                        k: v for k, v in data.items()
+                        if isinstance(v, dict) and not (
+                            v.get('permanent')
+                            and now - v.get('ts', 0) > 30 * 86400)}
+                    print(f"  📚 持久缓存载入 {len(self.persistent)} 条")
+            except Exception as e:
+                print(f"  ⚠️ 持久缓存损坏，忽略: {e}")
 
     def get(self, key):
         return self.entries.get(key) if key else None
+
+    def get_persistent(self, key):
+        return self.persistent.get(key) if key else None
+
+    def save(self):
+        if not self.cache_file or not self._persistent_dirty:
+            return
+        try:
+            self.cache_file.parent.mkdir(parents=True, exist_ok=True)
+            fd, tmp = tempfile.mkstemp(dir=str(self.cache_file.parent),
+                                       prefix='.cache.', suffix='.tmp')
+            with os.fdopen(fd, 'w', encoding='utf-8') as f:
+                json.dump(self.persistent, f, ensure_ascii=False)
+            os.replace(tmp, self.cache_file)
+            self._persistent_dirty = False
+        except Exception as e:
+            print(f"  ⚠️ 持久缓存保存失败: {e}")
 
     def _evict_oldest(self):
         key = next(iter(self.entries))
@@ -1352,7 +1396,7 @@ class ResultCache:
 
     def store(self, result):
         key = result.get('magnet_key')
-        if not key or key in self.entries or self.max_entries == 0:
+        if not key or key in self.entries:
             return
         if result['status'] not in ('ok', 'error_permanent'):
             return
@@ -1360,7 +1404,7 @@ class ResultCache:
         copied = []
         size = 0
         self.counter += 1
-        for path in result.get('temp_files') or []:
+        for path in (result.get('temp_files') or []) if self.max_entries else []:
             if path and os.path.exists(path):
                 dest = self.cache_dir / f"{self.counter}_{len(copied)}.jpg"
                 shutil.copyfile(path, dest)
@@ -1370,9 +1414,20 @@ class ResultCache:
         self.entries[key] = stored
         self.sizes[key] = size
         self.total_bytes += size
-        while len(self.entries) > self.max_entries or \
+        if self.cache_file and key not in self.persistent:
+            self.persistent[key] = {
+                'name': result.get('name', ''), 'count': result.get('count', ''),
+                'size': result.get('size', ''),
+                'screenshots': result.get('screenshots') or [],
+                'permanent': result['status'] == 'error_permanent',
+                'ts': time.time(),
+            }
+            while len(self.persistent) > 100000:
+                self.persistent.pop(next(iter(self.persistent)))
+            self._persistent_dirty = True
+        while self.entries and (len(self.entries) > self.max_entries or
                 (self.max_bytes and self.total_bytes > self.max_bytes
-                 and len(self.entries) > 1):
+                 and len(self.entries) > 1)):
             self._evict_oldest()
 
     def close(self):
@@ -1405,7 +1460,8 @@ def _batch_api_calls(batch, cache):
     for _row_num, cell_text, _extra in batch:
         key = magnet_key(cell_text)
         if key:
-            if key in seen or (cache and cache.get(key) is not None):
+            if key in seen or (cache and (cache.get(key) is not None
+                                          or cache.get_persistent(key) is not None)):
                 continue
             seen.add(key)
         calls += 1
@@ -1427,6 +1483,29 @@ def _run_batch(executor, batch, deadline, cache):
         cached = cache.get(key) if cache else None
         if cached is not None:
             results_by_row[row_num] = _clone_result(cached, cell_text, row_num, extra)
+        elif cache and cache.get_persistent(key) is not None:
+            entry = cache.get_persistent(key)
+            if entry.get('permanent'):
+                results_by_row[row_num] = {
+                    'magnet': cell_text, 'magnet_key': key, 'name': 'Error',
+                    'count': '', 'size': '', 'screenshots': [], 'temp_files': [],
+                    'row_num': row_num, 'status': 'error_permanent', 'extra': extra}
+            else:
+                urls = [s_.get('screenshot') for s_ in entry.get('screenshots', [])
+                        if s_.get('screenshot')]
+                temp_files, transient_failures = download_screenshots_parallel(
+                    urls, deadline=deadline)
+                result = {
+                    'magnet': cell_text, 'magnet_key': key,
+                    'name': entry.get('name', ''), 'count': entry.get('count', ''),
+                    'size': entry.get('size', ''),
+                    'screenshots': entry.get('screenshots') or [],
+                    'temp_files': temp_files, 'row_num': row_num,
+                    'status': 'screenshot_transient' if transient_failures else 'ok',
+                    'extra': extra}
+                results_by_row[row_num] = result
+                if not transient_failures:
+                    cache.store(result)
         elif key and key in representatives:
             duplicates.append((row_num, cell_text, extra, key))
         else:
@@ -1824,6 +1903,8 @@ def process_single_file(file_path, base_name, output_dir, progress_manager,
                 _save_checkpoint(ck_dir, start, chunks[start])
             if dirty_chunks:
                 progress_manager.save_state()
+                if cache:
+                    cache.save()
                 git_commit_files(output_dir)
             try_finalize_blocks()
 
@@ -1857,6 +1938,8 @@ def process_single_file(file_path, base_name, output_dir, progress_manager,
             progress_manager.save_state()
             pending_n = sum(1 for r in ck_rows if r['state'] == 'pending')
             print(f"  💾 检查点已保存（下标至 {next_index}，其中待重试 {pending_n} 行）")
+            if cache:
+                cache.save()
             git_commit_files(output_dir)
             try_finalize_blocks()
     finally:
@@ -1930,7 +2013,7 @@ def main(argv=None):
     total_processed = 0
     blocked_files = []
     read_error_files = []
-    cache = ResultCache()
+    cache = ResultCache(cache_file=output_dir / '.result-cache.json')
     try:
         for index, (file_path, base_name) in enumerate(unprocessed_files, 1):
             if time.time() >= deadline:
@@ -1964,6 +2047,7 @@ def main(argv=None):
             elif status == 'read_error':
                 read_error_files.append(file_path.name)
     finally:
+        cache.save()
         cache.close()
 
     print("\n" + "=" * 60)

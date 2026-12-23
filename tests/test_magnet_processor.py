@@ -483,3 +483,48 @@ class CheckpointImageDirTests(unittest.TestCase):
             row = mp._result_to_checkpoint_row(result, ck_dir, 0)
             self.assertEqual(row['images'], ['img_0_9_0.jpg'])
             self.assertTrue((ck_dir / 'img_0_9_0.jpg').exists())
+
+
+class OptimizationTests(unittest.TestCase):
+    def test_screenshot_resized_to_cell_box(self):
+        import io
+        from PIL import Image
+        buf = io.BytesIO()
+        Image.new('RGB', (2000, 1000), 'blue').save(buf, format='JPEG')
+        data = buf.getvalue()
+        resp = mock.Mock(status_code=200, headers={'Content-Length': str(len(data))})
+        resp.iter_content = lambda chunk_size=65536: [data]
+        resp.__enter__ = lambda s: resp
+        resp.__exit__ = lambda s, *a: False
+        with mock.patch.object(mp.requests, 'get', return_value=resp), \
+                mock.patch.object(mp, '_is_safe_image_url', return_value=True):
+            path, transient = mp.download_and_convert_to_jpeg(
+                'https://93.184.216.34/big.jpg')
+        self.assertIsNotNone(path)
+        with Image.open(path) as img:
+            self.assertLessEqual(img.width, 565)
+            self.assertLessEqual(img.height, 365)
+        os.unlink(path)
+
+    def test_persistent_cache_across_instances(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cache_file = Path(tmp) / '.result-cache.json'
+            key = 'btih:' + 'a' * 40
+            c1 = mp.ResultCache(cache_file=cache_file)
+            c1.store({'magnet_key': key, 'status': 'ok', 'name': 'M', 'count': 2,
+                      'size': '1 GB', 'screenshots': [], 'temp_files': []})
+            c1.save(); c1.close()
+            c2 = mp.ResultCache(cache_file=cache_file)
+            try:
+                entry = c2.get_persistent(key)
+                self.assertEqual(entry['name'], 'M')
+                # _run_batch 命中持久缓存时不提交 worker（不调用 API）
+                class BoomExecutor:
+                    def submit(self, *a):
+                        raise AssertionError('不应调用 API')
+                batch = [(2, 'magnet:?xt=urn:btih:' + 'a' * 40, [])]
+                results, broken = mp._run_batch(BoomExecutor(), batch, None, c2)
+                self.assertEqual(results[0]['status'], 'ok')
+                self.assertEqual(results[0]['name'], 'M')
+            finally:
+                c2.close()

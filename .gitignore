@@ -52,6 +52,7 @@ Output/*
 !Output/*.xls
 !Output/*.xlsm
 !Output/.progress.json
+!Output/.result-cache.json
 !Output/.checkpoint/
 !Output/.checkpoint/**
 
