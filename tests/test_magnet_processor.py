@@ -31,13 +31,15 @@ class MagnetProcessorTest(unittest.TestCase):
         self.inp.mkdir()
         self.out.mkdir()
         self.deadline = time.time() + 3600
-        self._orig = (mp.ProcessPoolExecutor, mp.BATCH_SIZE, mp._process_row_worker, mp.time)
+        self._orig = (mp.ProcessPoolExecutor, mp.CHUNK_SIZE, mp.FILE_ROWS,
+                      mp._process_row_worker, mp.time)
         mp.ProcessPoolExecutor = ThreadPoolExecutor
-        mp.BATCH_SIZE = 2
+        mp.CHUNK_SIZE = 2
+        mp.FILE_ROWS = 2
         mp.time = SimpleNamespace(time=time.time, sleep=lambda s: None)
 
     def tearDown(self):
-        (mp.ProcessPoolExecutor, mp.BATCH_SIZE,
+        (mp.ProcessPoolExecutor, mp.CHUNK_SIZE, mp.FILE_ROWS,
          mp._process_row_worker, mp.time) = self._orig
 
     def make_xlsx(self, name, rows, header=('链接',)):
@@ -90,42 +92,84 @@ class MagnetProcessorTest(unittest.TestCase):
         self.assertEqual(status, 'read_error')
         self.assertFalse(pm.is_file_completed(f))
 
-    def test_transient_batch_blocked_then_error_after_max(self):
+    def test_transient_pending_then_marked_after_10_attempts(self):
         f = self.make_xlsx('A.xlsx', ['magnet:?xt=urn:btih:AAA'])
         mp._process_row_worker = lambda args: make_result(
             args[0], args[1], 'error_transient', 'Error')
         pm = mp.ProgressManager(self.inp, self.out)
         processed, status = mp.process_single_file(
             f, 'A', self.out, pm, self.deadline, cache=mp.ResultCache())
-        self.assertEqual((processed, status), (0, 'blocked'))
+        self.assertEqual(status, 'pending_retry')
         self.assertEqual(pm.get_processed_rows(f), 0)
-        self.assertEqual(pm.peek_file_state(f)['blocked_runs'], 1)
-
-        state = pm.get_file_state(f)
-        state['blocked_runs'] = mp.MAX_BLOCKED_RUNS - 1
-        pm.save_state()
+        ck = self.out / '.checkpoint' / 'A' / 'chunk_0.json'
+        data = json.loads(ck.read_text())
+        self.assertEqual(data['rows'][0]['attempts'], 1)
+        self.assertEqual(data['rows'][0]['state'], 'pending')
+        # 模拟已累计失败 9 次，下一轮第 10 次仍失败 -> 标注定稿
+        data['rows'][0]['attempts'] = 9
+        ck.write_text(json.dumps(data))
         processed, status = mp.process_single_file(
             f, 'A', self.out, pm, self.deadline, cache=mp.ResultCache())
         self.assertEqual(status, 'done')
         self.assertEqual(pm.peek_file_state(f)['failed_rows'], [2])
-        self.assertEqual(pm.peek_file_state(f)['failed_batches'], [1])
+        self.assertFalse(ck.exists())
+        from openpyxl import load_workbook
+        ws = load_workbook(self.out / '0001_A.xlsx').active
+        self.assertEqual(ws.cell(row=2, column=2).value, 'Error（重试10次仍失败）')
 
-    def test_screenshot_transient_retried(self):
+    def test_permanent_no_resource_marked_immediately_no_retry(self):
         f = self.make_xlsx('A.xlsx', ['magnet:?xt=urn:btih:AAA'])
         calls = {'n': 0}
-
         def worker(args):
             calls['n'] += 1
-            if calls['n'] == 1:
-                return make_result(args[0], args[1], 'screenshot_transient')
-            return make_result(args[0], args[1])
-
+            return make_result(args[0], args[1], 'error_permanent', 'Error')
         mp._process_row_worker = worker
         pm = mp.ProgressManager(self.inp, self.out)
         processed, status = mp.process_single_file(
             f, 'A', self.out, pm, self.deadline, cache=mp.ResultCache())
         self.assertEqual(status, 'done')
-        self.assertEqual(calls['n'], 2)
+        self.assertEqual(calls['n'], 1)
+        self.assertEqual(pm.peek_file_state(f).get('failed_rows'), [])
+        from openpyxl import load_workbook
+        ws = load_workbook(self.out / '0001_A.xlsx').active
+        self.assertEqual(ws.cell(row=2, column=2).value, 'Error（无此资源）')
+
+    def test_chunk_checkpoint_and_file_rows(self):
+        rows = [f'magnet:?xt=urn:btih:{i:040d}' for i in range(5)]
+        f = self.make_xlsx('A.xlsx', rows)
+        mp._process_row_worker = lambda args: make_result(args[0], args[1])
+        pm = mp.ProgressManager(self.inp, self.out)
+        processed, status = mp.process_single_file(
+            f, 'A', self.out, pm, self.deadline, cache=mp.ResultCache())
+        self.assertEqual((processed, status), (5, 'done'))
+        # FILE_ROWS=2 -> 3 个文件（2/2/1 行），检查点已清理
+        self.assertEqual(sorted(p.name for p in self.out.glob('*.xlsx')),
+                         ['0001_A.xlsx', '0002_A.xlsx', '0003_A.xlsx'])
+        self.assertEqual(list((self.out / '.checkpoint').rglob('chunk_*.json')), [])
+
+    def test_screenshot_transient_retried_next_round_without_api(self):
+        f = self.make_xlsx('A.xlsx', ['magnet:?xt=urn:btih:AAA'])
+        calls = {'n': 0}
+        def worker(args):
+            calls['n'] += 1
+            r = make_result(args[0], args[1], 'screenshot_transient')
+            r['screenshots'] = [{'screenshot': 'https://93.184.216.34/x.jpg'}]
+            return r
+        mp._process_row_worker = worker
+        pm = mp.ProgressManager(self.inp, self.out)
+        processed, status = mp.process_single_file(
+            f, 'A', self.out, pm, self.deadline, cache=mp.ResultCache())
+        self.assertEqual(status, 'pending_retry')
+        # 下一轮只重下截图，不再调用 worker/API
+        orig_dl = mp.download_screenshots_parallel
+        mp.download_screenshots_parallel = lambda urls, deadline=None: ([], 0)
+        try:
+            processed, status = mp.process_single_file(
+                f, 'A', self.out, pm, self.deadline, cache=mp.ResultCache())
+        finally:
+            mp.download_screenshots_parallel = orig_dl
+        self.assertEqual(status, 'done')
+        self.assertEqual(calls['n'], 1)
 
     def test_duplicate_magnet_queried_once(self):
         f = self.make_xlsx('A.xlsx', ['magnet:?xt=urn:btih:SAME&dn=x',
@@ -157,7 +201,7 @@ class MagnetProcessorTest(unittest.TestCase):
         pm = mp.ProgressManager(self.inp, self.out)
         processed, status = mp.process_single_file(
             f, 'A', self.out, pm, self.deadline, cache=mp.ResultCache())
-        self.assertEqual((processed, status), (0, 'blocked'))
+        self.assertEqual(status, 'pending_retry')
 
     def test_formula_injection_not_written(self):
         batch = [dict(magnet='magnet:?x', name='=HYPERLINK("http://evil")',
@@ -250,15 +294,16 @@ class MagnetProcessorTest(unittest.TestCase):
         f = self.make_xlsx('A.xlsx', ['magnet:?xt=urn:btih:1'])
         pm = mp.ProgressManager(self.inp, self.out)
         state = pm.get_file_state(f)
-        state.update({'processed_rows': 100, 'completed': True,
-                      'batches_created': [1, 2], 'failed_rows': [60],
-                      'failed_batches': [2], 'batch_size': 50, 'base_name': 'A'})
+        state.update({'processed_rows': 4, 'next_index': 4, 'completed': True,
+                      'batches_created': [1, 2], 'failed_rows': [4],
+                      'failed_batches': [2], 'failed_batch_starts': {'2': 2},
+                      'base_name': 'A'})
         pm.save_state()
         (self.out / '0001_A.xlsx').write_bytes(b'x')
         (self.out / '0002_A.xlsx').write_bytes(b'y')
         self.assertTrue(mp.prepare_retry_failed(self.inp, self.out, pm))
         state = pm.peek_file_state(f)
-        self.assertEqual(state['processed_rows'], 50)
+        self.assertEqual(state['processed_rows'], 2)
         self.assertFalse(state['completed'])
         self.assertEqual(state['failed_rows'], [])
         self.assertTrue((self.out / '0001_A.xlsx').exists())

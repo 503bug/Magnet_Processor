@@ -52,6 +52,8 @@ Output/*
 !Output/*.xls
 !Output/*.xlsm
 !Output/.progress.json
+!Output/.checkpoint/
+!Output/.checkpoint/**
 
 # 临时文件
 *.tmp

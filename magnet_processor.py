@@ -52,19 +52,23 @@ def _env_int(name, default, lo, hi):
 
 
 # ========== 用户可调配置 ==========
-BATCH_SIZE = 50                 # 每批处理行数（处理满 50 行立即保存一个 Excel 文件）
+CHUNK_SIZE = 100                # 每处理 100 行保存一次检查点（断点续传粒度）
+FILE_ROWS = 1000                # 每 1000 行保存一个输出 Excel 文件
+BATCH_SIZE = CHUNK_SIZE         # 兼容旧引用
 MAX_RETRIES = 5                 # 图片下载重试次数
 API_MAX_RETRIES = 8             # API 请求重试次数（比图片更多，因为 429 是常态）
 TIMEOUT = 20                    # 请求读超时（秒）
 DEFAULT_COL_WIDTH = 80          # 截图列宽（字符数）
 DEFAULT_ROW_HEIGHT = 274        # 截图行高（磅）
 JPEG_QUALITY = 85               # JPEG 压缩质量
-MAX_RUN_TIME = _env_int('MAX_RUN_TIME', 330, 1, 24 * 60)  # 单次最大运行时间（分钟，全部文件合计）
+MAX_RUN_TIME = _env_int('MAX_RUN_TIME', 320, 1, 24 * 60)  # 单次最大运行时间（分钟，全部文件合计）
 
 # ========== 并行 & 限速配置 ==========
 MAX_WORKERS = _env_int('MAX_WORKERS', 4, 1, 16)                 # 跨行进程数
 SCREENSHOT_THREADS = _env_int('SCREENSHOT_THREADS', 4, 1, 32)   # 行内截图并行线程数
-API_RATE_LIMIT = _env_int('API_RATE_LIMIT', 4, 1, 600)          # 每分钟最大 API 请求数（官方 5，留冗余用 4）
+API_RATE_LIMIT = _env_int('API_RATE_LIMIT', 4, 1, 600)          # 每分钟最大 API 请求数
+# whatslink 官网只说匿名免费调用按 IP/域名有配额、未公布具体数字，并要求勿滥用；
+# 4 次/分钟是保守自限速，不代表官方配额。更高配额需按官网流程邮件申请。
 API_RATE_WINDOW = 60                                            # 限速时间窗口（秒）
 
 # ========== 退避策略 ==========
@@ -75,8 +79,8 @@ API_REQUEST_DELAY = 0.3         # 每次 API 请求前的固定小延迟（秒�
 IMAGE_BACKOFF_429_BASE = 10     # 图片 429 基础退避秒数（线性增长）
 
 # ========== 失败处理 ==========
-BATCH_TRANSIENT_RETRIES = 2     # 一批内临时失败行的额外重试轮数
-MAX_BLOCKED_RUNS = 5            # 同一批连续被临时失败挡住的运行次数上限，超过后记 Error 并推进
+MAX_ROW_ATTEMPTS = 10           # 临时失败行逐轮重试的累计上限，满 10 次标注失败
+# API 明确返回无此资源（404/410/400、API error）立即标注，不重试
 MAX_IMAGE_BYTES = 20 * 1024 * 1024   # 单张截图下载大小上限
 MAX_IMAGE_PIXELS = 40_000_000        # 单张截图像素上限（防解压炸弹）
 MAX_SCREENSHOTS = 10                 # 每行最多嵌入的截图数
@@ -257,8 +261,8 @@ def get_magnet_info(magnet_link, deadline=None):
     调用 whatslink.info API 获取磁力信息。
     返回 (info, transient)：
       - 成功：(info_dict, False)
-      - 永久失败（4xx、API error、响应非法）：(None, False)
-      - 临时失败（429/5xx/超时重试耗尽，或超过运行截止时间）：(None, True)
+      - 永久失败（API 明确返回无此资源：404/410/400、API error）：(None, False)，立即标注不重试
+      - 临时失败（429/5xx/其它 4xx/响应非法/超时重试耗尽/超过截止时间）：(None, True)，下一轮重试
     """
     url = "https://whatslink.info/api/v1/link"
     params = {"url": magnet_link}
@@ -271,10 +275,10 @@ def get_magnet_info(magnet_link, deadline=None):
     for attempt in range(API_MAX_RETRIES):
         last_attempt = attempt == API_MAX_RETRIES - 1
         if deadline is not None and time.time() >= deadline:
-            print("    ⏸ 已达运行截止时间，API 请求放弃，该批稍后重试")
+            print("    ⏸ 已达运行截止时间，API 请求放弃，下一轮重试")
             return None, True
         if not get_rate_limiter().acquire(deadline):
-            print("    ⏸ 已达运行截止时间，API 请求放弃，该批稍后重试")
+            print("    ⏸ 已达运行截止时间，API 请求放弃，下一轮重试")
             return None, True
         if API_REQUEST_DELAY > 0:
             time.sleep(API_REQUEST_DELAY)
@@ -302,19 +306,23 @@ def get_magnet_info(magnet_link, deadline=None):
                         return None, True
                 continue
 
-            if resp.status_code >= 400:
-                print(f"    ❌ API HTTP {resp.status_code}（不可重试）: {resp.text[:150]}")
+            if resp.status_code in (400, 404, 410):
+                print(f"    ❌ API HTTP {resp.status_code}（无此资源，不重试）: {resp.text[:150]}")
                 return None, False
+            if resp.status_code >= 400:
+                # 401/403 等可能是配额/临时封禁，按临时失败下一轮重试
+                print(f"    ⏸ API HTTP {resp.status_code}（临时失败）: {resp.text[:150]}")
+                return None, True
 
             try:
                 data = resp.json()
             except ValueError:
-                print(f"    ❌ API 返回非 JSON 响应（不可重试）: {resp.text[:150]}")
-                return None, False
+                print(f"    ⏸ API 返回非 JSON 响应（临时失败）: {resp.text[:150]}")
+                return None, True
 
             if not isinstance(data, dict):
-                print(f"    ❌ API 返回结构非法（不可重试）: {str(data)[:150]}")
-                return None, False
+                print(f"    ⏸ API 返回结构非法（临时失败）: {str(data)[:150]}")
+                return None, True
 
             if data.get("error"):
                 print(f"    API返回错误: {data['error']}")
@@ -358,7 +366,7 @@ def get_magnet_info(magnet_link, deadline=None):
             print(f"    ❌ API 请求不可重试异常: {e}")
             return None, False
 
-    print(f"    ❌ API 临时失败（已重试 {API_MAX_RETRIES} 次）: {last_error}，该批稍后重试")
+    print(f"    ❌ API 临时失败（本轮已重试 {API_MAX_RETRIES} 次）: {last_error}，下一轮再重试")
     return None, True
 
 
@@ -619,7 +627,7 @@ def get_file_hash(file_path):
     return hasher.hexdigest()
 
 
-def git_commit_files(output_dir, batch_filename):
+def git_commit_files(output_dir, batch_filename=None):
     """
     提交批次文件、进度文件以及 Output 目录内的删除到 Git（带 push 重试）。
     删除也要暂存（git add -A 限定批次/进度路径），否则旧批次会残留在仓库。
@@ -637,10 +645,15 @@ def git_commit_files(output_dir, batch_filename):
                         'github-actions[bot]@users.noreply.github.com'],
                        check=False, capture_output=True)
 
-        # 暂存 Output 下批次文件的增删改（pathspec glob 不匹配子目录）
+        # 暂存 Output 下批次文件与检查点的增删改
         subprocess.run(['git', 'add', '-A', '--', f':(glob){output_dir}/*.xlsx'],
                        check=False, capture_output=True)
-        for path in [output_dir / '.progress.json', output_dir / batch_filename]:
+        subprocess.run(['git', 'add', '-A', '-f', '--', str(output_dir / '.checkpoint')],
+                       check=False, capture_output=True)
+        paths = [output_dir / '.progress.json']
+        if batch_filename:
+            paths.append(output_dir / batch_filename)
+        for path in paths:
             if path.exists():
                 add = subprocess.run(['git', 'add', '-f', str(path)],
                                      capture_output=True, text=True)
@@ -653,7 +666,8 @@ def git_commit_files(output_dir, batch_filename):
             print(f"  ⏭️  无变更，跳过提交")
             return True
 
-        commit = subprocess.run(['git', 'commit', '-m', f"更新进度和批次 {batch_filename} [skip ci]"],
+        label = batch_filename or '检查点'
+        commit = subprocess.run(['git', 'commit', '-m', f"更新进度和{label} [skip ci]"],
                                 capture_output=True, text=True)
         if commit.returncode != 0:
             print(f"  ⚠️ git commit 失败: {commit.stderr.strip()[:200]}")
@@ -662,7 +676,7 @@ def git_commit_files(output_dir, batch_filename):
         for attempt in range(3):
             push_result = subprocess.run(['git', 'push'], capture_output=True, text=True)
             if push_result.returncode == 0:
-                print(f"  ✅ Git 提交成功: {batch_filename}")
+                print(f"  ✅ Git 提交成功: {label}")
                 return True
             print(f"  ⚠️ Git push 失败 ({attempt + 1}/3): {push_result.stderr.strip()[:200]}")
             if attempt < 2:
@@ -675,7 +689,7 @@ def git_commit_files(output_dir, batch_filename):
                     return False
                 time.sleep(2)
 
-        print(f"  ⚠️ Git push 最终失败，该批将在下次运行重做")
+        print(f"  ⚠️ Git push 最终失败，检查点/批次将在下次运行重做")
         return False
 
     except Exception as e:
@@ -709,7 +723,7 @@ def _process_row_worker(args):
 
     link = extract_magnet(cell_text)
     if not link:
-        result['name'] = "Invalid Link"
+        result['name'] = "Error（无效磁力链接）"
         result['status'] = 'invalid'
         return result
 
@@ -807,12 +821,12 @@ class ProgressManager:
                 'completed': False,
                 'last_modified': '',
                 'batches_created': [],
-                'blocked_runs': 0,
+                'next_index': 0,
                 'failed_rows': [],
                 'failed_batches': [],
+                'failed_batch_starts': {},
                 'read_error_hash': '',
                 'base_name': '',
-                'batch_size': BATCH_SIZE,
             }
         return self.state[file_key]
 
@@ -833,8 +847,6 @@ class ProgressManager:
             state['total_rows'] = total_rows
         if completed:
             state['completed'] = True
-        state['blocked_runs'] = 0
-        state['batch_size'] = BATCH_SIZE
         state['last_modified'] = datetime.now().isoformat()
         if batch_num is not None:
             if batch_num not in state.setdefault('batches_created', []):
@@ -999,6 +1011,37 @@ def _delete_old_batches(output_dir, base_name, from_batch=None):
     return removed
 
 
+def _checkpoint_dir(output_dir, base_name):
+    return output_dir / '.checkpoint' / base_name
+
+
+def _delete_checkpoints(output_dir, base_name, from_index=None, to_index=None):
+    """删除某文件的检查点；from_index 给定时只删该下标起的 chunk。"""
+    ck_dir = _checkpoint_dir(output_dir, base_name)
+    if not ck_dir.exists():
+        return 0
+    removed = 0
+    for path in list(ck_dir.glob('chunk_*.json')):
+        try:
+            start = int(path.stem.split('_')[1])
+        except Exception:
+            start = 0
+        if (from_index is None or start >= from_index) and \
+                (to_index is None or start < to_index):
+            try:
+                data = json.loads(path.read_text(encoding='utf-8'))
+                for row in data.get('rows', []):
+                    for img in row.get('images', []):
+                        (ck_dir / img).unlink(missing_ok=True)
+            except Exception:
+                pass
+            path.unlink(missing_ok=True)
+            removed += 1
+    if from_index is None:
+        shutil.rmtree(ck_dir, ignore_errors=True)
+    return removed
+
+
 def get_unprocessed_files(input_dir, output_dir, progress_manager):
     """
     返回 [(file_path, base_name), ...]，按文件名自然数字序。
@@ -1029,6 +1072,7 @@ def get_unprocessed_files(input_dir, output_dir, progress_manager):
             if Path(key).stem not in current_stems:
                 print(f"  🧹 输入文件已删除，清理残留输出: {key}")
                 _delete_old_batches(output_dir, base)
+                _delete_checkpoints(output_dir, base)
             del progress_manager.state[key]
         if stale_keys:
             progress_manager.save_state()
@@ -1080,6 +1124,7 @@ def get_unprocessed_files(input_dir, output_dir, progress_manager):
         if stored_hash and stored_hash != file_hash:
             print(f"  文件 {file_path.name} 已变更，重置进度并删除旧批次")
             _delete_old_batches(output_dir, base_name)
+            _delete_checkpoints(output_dir, base_name)
             progress_manager.reset_file_state(file_path, file_hash)
             progress_manager.get_file_state(file_path)['base_name'] = base_name
             dirty = True
@@ -1109,8 +1154,9 @@ def get_unprocessed_files(input_dir, output_dir, progress_manager):
 
 def prepare_retry_failed(input_dir, output_dir, progress_manager):
     """
-    --retry-failed / RETRY_FAILED=1 时调用：把有 failed_rows 的文件
-    回退到最早失败批次的起点，删除该批次及之后的输出，正常流程重做。
+    --retry-failed / RETRY_FAILED=1 时调用：把有 failed_rows（重试满
+    10 次被标注的行）的文件回退到最早失败输出文件的起点重做。
+    API 明确无此资源的行不进 failed_rows，不会被重做。
     """
     changed = False
     for key, state in list(progress_manager.state.items()):
@@ -1121,29 +1167,28 @@ def prepare_retry_failed(input_dir, output_dir, progress_manager):
         file_path = Path(key)
         base_name = state.get('base_name') or file_path.stem
         failed_batches = state.get('failed_batches') or []
-        batch_size = state.get('batch_size') or BATCH_SIZE
         if failed_batches:
             first_failed = min(failed_batches)
             starts = state.get('failed_batch_starts') or {}
-            if str(first_failed) in starts:
-                state['processed_rows'] = starts[str(first_failed)]
-            else:
-                # 旧进度没有精确记录时才估算
-                state['processed_rows'] = (first_failed - 1) * batch_size
+            start_index = starts.get(str(first_failed), (first_failed - 1) * FILE_ROWS)
+            state['processed_rows'] = start_index
+            state['next_index'] = start_index
             state['batches_created'] = [b for b in state.get('batches_created', [])
                                         if b < first_failed]
             _delete_old_batches(output_dir, base_name, from_batch=first_failed)
-            print(f"  🔁 {file_path.name} 回退到批次 {first_failed} 重做失败行")
+            _delete_checkpoints(output_dir, base_name, from_index=start_index)
+            print(f"  🔁 {file_path.name} 回退到第 {first_failed} 个输出文件重做失败行")
         else:
             state['processed_rows'] = 0
+            state['next_index'] = 0
             state['batches_created'] = []
             _delete_old_batches(output_dir, base_name)
-            print(f"  🔁 {file_path.name} 无失败批次记录，整文件重做")
+            _delete_checkpoints(output_dir, base_name)
+            print(f"  🔁 {file_path.name} 无失败文件记录，整文件重做")
         state['completed'] = False
         state['failed_rows'] = []
         state['failed_batches'] = []
         state['failed_batch_starts'] = {}
-        state['blocked_runs'] = 0
         changed = True
     if changed:
         progress_manager.save_state()
@@ -1476,16 +1521,118 @@ def _run_batch(executor, batch, deadline, cache):
 _TRANSIENT_STATUSES = ('error_transient', 'screenshot_transient')
 
 
+def _serialize_extra(extra):
+    out = []
+    for value in extra or []:
+        if isinstance(value, (datetime, date)):
+            out.append({'__date__': value.isoformat()})
+        elif isinstance(value, (str, int, float, bool)) or value is None:
+            out.append(value)
+        else:
+            out.append(str(value))
+    return out
+
+
+def _deserialize_extra(extra):
+    out = []
+    for value in extra or []:
+        if isinstance(value, dict) and '__date__' in value:
+            try:
+                out.append(datetime.fromisoformat(value['__date__']))
+            except ValueError:
+                out.append(value['__date__'])
+        else:
+            out.append(value)
+    return out
+
+
+def _result_to_checkpoint_row(result, ck_dir, chunk_start):
+    """把一行结果转成检查点记录；截图临时文件移入检查点目录持久保存。"""
+    status = result['status']
+    if status == 'error_permanent':
+        state, name = 'resolved', 'Error（无此资源）'
+    elif status == 'invalid':
+        state, name = 'resolved', result['name']
+    elif status in _TRANSIENT_STATUSES:
+        state, name = 'pending', result.get('name') or ''
+    else:
+        state, name = 'resolved', result.get('name') or ''
+    images = []
+    for i, path in enumerate(result.get('temp_files') or []):
+        if path and os.path.exists(path):
+            dest_name = f"img_{chunk_start}_{result['row_num']}_{i}.jpg"
+            shutil.copyfile(path, ck_dir / dest_name)
+            images.append(dest_name)
+    return {
+        'row_num': result['row_num'],
+        'magnet': result['magnet'],
+        'name': name,
+        'count': result.get('count', ''),
+        'size': result.get('size', ''),
+        'screenshots': result.get('screenshots') or [],
+        'images': images,
+        'extra': _serialize_extra(result.get('extra')),
+        'state': state,
+        'pending_kind': ('screenshot' if status == 'screenshot_transient'
+                         else 'api') if state == 'pending' else '',
+        'attempts': 1 if state == 'pending' else 0,
+    }
+
+
+def _mark_exhausted(row):
+    """累计重试满 MAX_ROW_ATTEMPTS 次仍失败：标注并定稿。"""
+    row['state'] = 'resolved'
+    row['pending_kind'] = ''
+    if row.get('name') and not row['name'].startswith('Error'):
+        row['name'] = f"{row['name']}（截图重试{MAX_ROW_ATTEMPTS}次仍失败）"
+    else:
+        row['name'] = f'Error（重试{MAX_ROW_ATTEMPTS}次仍失败）'
+        row['count'] = ''
+        row['size'] = ''
+
+
+def _save_checkpoint(ck_dir, chunk_start, rows):
+    ck_dir.mkdir(parents=True, exist_ok=True)
+    path = ck_dir / f'chunk_{chunk_start}.json'
+    fd, tmp = tempfile.mkstemp(dir=str(ck_dir), prefix='.chunk.', suffix='.tmp')
+    try:
+        with os.fdopen(fd, 'w', encoding='utf-8') as f:
+            json.dump({'chunk_start': chunk_start, 'rows': rows}, f,
+                      ensure_ascii=False)
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def _load_checkpoints(ck_dir):
+    """返回 {chunk_start: rows}，损坏的检查点跳过并告警（该 chunk 将重做）。"""
+    chunks = {}
+    if ck_dir.exists():
+        for path in sorted(ck_dir.glob('chunk_*.json')):
+            try:
+                data = json.loads(path.read_text(encoding='utf-8'))
+                chunks[int(data['chunk_start'])] = data['rows']
+            except Exception as e:
+                print(f"  ⚠️ 检查点损坏，跳过 {path.name}: {e}")
+    return chunks
+
+
 def process_single_file(file_path, base_name, output_dir, progress_manager,
                         deadline, cache=None, run_processed=0,
                         file_index=None, total_files=None):
     """
-    处理单个 Excel 文件。每批 BATCH_SIZE 行保存一个 Excel 并提交 Git。
-    批次原子：临时失败（含截图临时失败）先批内重试，仍失败整批不保存、
-    进度不推进，下次运行重做；连续 MAX_BLOCKED_RUNS 次被挡才记 Error 推进。
-    截止时间贯穿 worker/限速/重试，被截止打断的批次也计入 blocked_runs，
-    不会出现每轮都被杀、计数永远不累积的死循环。
-    返回 (本次处理行数, 状态) done / partial_time / blocked / read_error
+    处理单个 Excel 文件：
+    - 每 CHUNK_SIZE(100) 行处理后保存检查点并提交 Git（断点续传）
+    - 每 FILE_ROWS(1000) 行合并保存一个输出 Excel，删除该段检查点
+    - API 明确返回无此资源：立即标注 Error（无此资源），不重试
+    - 临时失败行留在检查点待重试，下一轮运行再试；累计满
+      MAX_ROW_ATTEMPTS(10) 次仍失败则标注 Error（重试10次仍失败）
+    - 截图临时失败只重下截图，不重复调用 API
+    返回 (本次定稿行数, 状态) done / partial_time / pending_retry / read_error
     """
     file_label = f"[{file_index}/{total_files}] " if file_index and total_files else ""
     print(f"{file_label}处理文件: {file_path.name}")
@@ -1501,152 +1648,231 @@ def process_single_file(file_path, base_name, output_dir, progress_manager,
         return 0, 'read_error'
 
     total_rows = len(rows)
-    start_row = progress_manager.get_processed_rows(file_path)
+    state = progress_manager.get_file_state(file_path)
+    finalized = state.get('processed_rows') or 0
+    next_index = state.get('next_index')
+    if next_index is None:
+        next_index = finalized
     print(f"  标题行: {headers}")
-    print(f"  总数据行数（第一列非空）: {total_rows}")
+    print(f"  总数据行数（第一列非空）: {total_rows}，已定稿 {finalized}，"
+          f"已处理到下标 {next_index}")
 
-    if start_row > total_rows:
-        print(f"  ⚠️ 已处理行数 {start_row} 超过总行数 {total_rows}（进度与文件不一致），重置该文件")
+    if finalized > total_rows or next_index > total_rows:
+        print(f"  ⚠️ 进度与文件不一致（定稿 {finalized}/下标 {next_index} > 总行数 "
+              f"{total_rows}），重置该文件")
         _delete_old_batches(output_dir, base_name)
+        _delete_checkpoints(output_dir, base_name)
         progress_manager.reset_file_state(file_path, get_file_hash(file_path))
-        progress_manager.get_file_state(file_path)['base_name'] = base_name
+        state = progress_manager.get_file_state(file_path)
+        state['base_name'] = base_name
         progress_manager.save_state()
-        start_row = 0
+        finalized = next_index = 0
 
-    if start_row >= total_rows:
+    if finalized >= total_rows:
         progress_manager.mark_file_processed(file_path)
         print(f"  ✓ 文件 {file_path.name} 已全部处理完成！")
         return 0, 'done'
 
-    if start_row > 0:
-        print(f"  从第 {start_row + 1} 条数据继续（已处理 {start_row} 条）")
+    ck_dir = _checkpoint_dir(output_dir, base_name)
+    chunks = _load_checkpoints(ck_dir)
+    stale_starts = [s_ for s_ in chunks if s_ < finalized]
+    if stale_starts:
+        _delete_checkpoints(output_dir, base_name, to_index=finalized)
+        for s_ in stale_starts:
+            del chunks[s_]
+    # 检查点与进度对齐：next_index 以实际检查点覆盖为准，防止进度/检查点不一致
+    covered = finalized
+    while covered in chunks:
+        covered += len(chunks[covered])
+    if covered != next_index:
+        print(f"  ⚠️ 进度下标 {next_index} 与检查点覆盖 {covered} 不一致，以检查点为准")
+        next_index = covered
+        state['next_index'] = next_index
+        progress_manager.save_state()
 
-    rows_to_process = rows[start_row:]
-    print(f"  本次计划处理: {len(rows_to_process)} 行数据")
-    print(f"  每 {BATCH_SIZE} 行保存一个 Excel 文件")
-    print(f"  跨行并行进程数: {MAX_WORKERS}，行内截图并行线程数: {SCREENSHOT_THREADS}")
-    print(f"  API 限速: {API_RATE_LIMIT} 次/分钟")
-
-    processed_count = 0
-    # 批次号按已创建批次延续，改 BATCH_SIZE 也不会覆盖已有批次
-    batches_created = progress_manager.peek_file_state(file_path).get('batches_created') or []
-    batch_num = (max(batches_created) + 1) if batches_created else 1
-
+    print(f"  每 {CHUNK_SIZE} 行保存检查点，每 {FILE_ROWS} 行保存一个文件；"
+          f"API 限速 {API_RATE_LIMIT} 次/分钟，临时失败最多重试 {MAX_ROW_ATTEMPTS} 轮")
+    finalized_this_run = 0
     executor = ProcessPoolExecutor(max_workers=MAX_WORKERS)
-    try:
-        for batch_start in range(0, len(rows_to_process), BATCH_SIZE):
-            batch = rows_to_process[batch_start:batch_start + BATCH_SIZE]
+    pool_broken = False
 
+    def ensure_executor():
+        nonlocal executor, pool_broken
+        if pool_broken:
+            executor.shutdown(wait=False, cancel_futures=True)
+            executor = ProcessPoolExecutor(max_workers=MAX_WORKERS)
+            pool_broken = False
+            print("  ♻️ 进程池已重建")
+
+    def try_finalize_blocks():
+        """把已完整覆盖且无待重试行的 1000 行段合并成输出文件。"""
+        nonlocal finalized, finalized_this_run
+        while finalized < total_rows:
+            block_end = min(finalized + FILE_ROWS, total_rows)
+            block_rows = []
+            cursor = finalized
+            complete = True
+            while cursor < block_end:
+                chunk_rows = chunks.get(cursor)
+                if chunk_rows is None:
+                    complete = False
+                    break
+                block_rows.extend(chunk_rows)
+                cursor += len(chunk_rows)
+            if not complete or cursor != block_end:
+                return
+            if any(r['state'] == 'pending' for r in block_rows):
+                return
+            block_num = finalized // FILE_ROWS + 1
+            results = [{
+                'magnet': r['magnet'], 'name': r['name'], 'count': r['count'],
+                'size': r['size'], 'row_num': r['row_num'],
+                'extra': _deserialize_extra(r.get('extra')),
+                'temp_files': [str(ck_dir / img) for img in r.get('images', [])],
+            } for r in block_rows]
+            filename = save_batch_to_file(results, headers, block_num,
+                                          output_dir, base_name)
+            # 记录重试满 10 次被标注的行，供 --retry-failed 定位
+            marked = [r['row_num'] for r in block_rows
+                      if '仍失败' in (r.get('name') or '')]
+            if marked:
+                for n in marked:
+                    if n not in state.setdefault('failed_rows', []):
+                        state['failed_rows'].append(n)
+                if block_num not in state.setdefault('failed_batches', []):
+                    state['failed_batches'].append(block_num)
+                state.setdefault('failed_batch_starts', {})[str(block_num)] = finalized
+            _delete_checkpoints(output_dir, base_name,
+                                from_index=finalized, to_index=block_end)
+            for start in [s for s in chunks if finalized <= s < block_end]:
+                del chunks[start]
+            finalized = block_end
+            finalized_this_run += len(block_rows)
+            state['processed_rows'] = finalized
+            state['total_rows'] = total_rows
+            if block_num not in state.setdefault('batches_created', []):
+                state['batches_created'].append(block_num)
+            state['last_modified'] = datetime.now().isoformat()
+            progress_manager.save_state()
+            print(f"  💾 已定稿 {finalized}/{total_rows} 行 -> {filename}")
+            git_commit_files(output_dir, filename)
+
+    try:
+        # ---- 第一阶段：重试上一轮留下的待重试行（每行本轮只试一次）----
+        pending_snapshot = [(start, row) for start in sorted(chunks)
+                            for row in chunks[start] if row['state'] == 'pending']
+        if pending_snapshot:
+            print(f"  🔁 上一轮待重试 {len(pending_snapshot)} 行，本轮各重试一次")
+            api_pending = [(s, r) for s, r in pending_snapshot
+                           if r.get('pending_kind') != 'screenshot']
+            shot_pending = [(s, r) for s, r in pending_snapshot
+                            if r.get('pending_kind') == 'screenshot']
+            dirty_chunks = set()
+
+            if api_pending and time.time() < deadline:
+                ensure_executor()
+                batch = [(r['row_num'], r['magnet'],
+                          _deserialize_extra(r.get('extra')))
+                         for _s, r in api_pending]
+                results, pool_broken = _run_batch(executor, batch, deadline, cache)
+                by_row = {r['row_num']: r for r in results}
+                for start, row in api_pending:
+                    result = by_row.get(row['row_num'])
+                    if result is None:
+                        continue
+                    new_row = _result_to_checkpoint_row(result, ck_dir, start)
+                    _cleanup_temp_files([result])
+                    if new_row['state'] == 'pending':
+                        new_row['attempts'] = row.get('attempts', 1) + 1
+                        # 保留旧截图（若有）避免覆盖丢失
+                        if row.get('images') and not new_row['images']:
+                            new_row['images'] = row['images']
+                        if new_row['attempts'] >= MAX_ROW_ATTEMPTS:
+                            _mark_exhausted(new_row)
+                    row.update(new_row)
+                    dirty_chunks.add(start)
+
+            for start, row in shot_pending:
+                if time.time() >= deadline:
+                    break
+                urls = [s.get('screenshot') for s in row.get('screenshots', [])
+                        if s.get('screenshot')]
+                temp_files, transient_failures = download_screenshots_parallel(
+                    urls, deadline=deadline)
+                if transient_failures:
+                    _cleanup_temp_files([{'temp_files': temp_files}])
+                    row['attempts'] = row.get('attempts', 1) + 1
+                    if row['attempts'] >= MAX_ROW_ATTEMPTS:
+                        _mark_exhausted(row)
+                else:
+                    for img in row.get('images', []):
+                        (ck_dir / img).unlink(missing_ok=True)
+                    images = []
+                    for i, path in enumerate(temp_files):
+                        dest_name = f"img_{start}_{row['row_num']}_{i}.jpg"
+                        shutil.copyfile(path, ck_dir / dest_name)
+                        images.append(dest_name)
+                    _cleanup_temp_files([{'temp_files': temp_files}])
+                    row['images'] = images
+                    row['state'] = 'resolved'
+                    row['pending_kind'] = ''
+                dirty_chunks.add(start)
+
+            for start in dirty_chunks:
+                _save_checkpoint(ck_dir, start, chunks[start])
+            if dirty_chunks:
+                progress_manager.save_state()
+                git_commit_files(output_dir)
+            try_finalize_blocks()
+
+        # ---- 第二阶段：处理新行，每 100 行存检查点 ----
+        while next_index < total_rows:
+            chunk = rows[next_index:next_index + CHUNK_SIZE]
             remaining = deadline - time.time()
-            estimated_batch_seconds = _batch_api_calls(batch, cache) / API_RATE_LIMIT * 60 * 1.2 + 60
-            already_processed = run_processed + processed_count
-            if remaining <= 0 or (already_processed > 0
-                                  and remaining < estimated_batch_seconds):
+            estimated = _batch_api_calls(chunk, cache) / API_RATE_LIMIT * 60 * 1.2 + 60
+            already = run_processed + finalized_this_run + (next_index - finalized)
+            if remaining <= 0 or (already > 0 and remaining < estimated):
                 print(f"  已接近运行时间上限（剩余 {max(0, remaining) / 60:.1f} 分钟），"
                       f"下次运行继续")
-                return processed_count, 'partial_time'
-
-            print(f"\n  ▶ 批次 {batch_num}（{len(batch)} 行，"
-                  f"进度 {batch_start + 1}-{batch_start + len(batch)}/{len(rows_to_process)}）")
-
-            results, pool_broken = _run_batch(executor, batch, deadline, cache)
-
-            for retry_round in range(BATCH_TRANSIENT_RETRIES):
-                failed = [r for r in results if r['status'] in _TRANSIENT_STATUSES]
-                if not failed:
-                    break
-                if time.time() >= deadline:
-                    print("  ⏸ 已达运行截止时间，停止批内重试")
-                    break
-                print(f"  🔁 {len(failed)} 行临时失败，批内重试 "
-                      f"({retry_round + 1}/{BATCH_TRANSIENT_RETRIES})")
-                if pool_broken:
-                    executor.shutdown(wait=False, cancel_futures=True)
-                    executor = ProcessPoolExecutor(max_workers=MAX_WORKERS)
-                    pool_broken = False
-                    print("  ♻️ 进程池已重建")
-                if not _sleep_until(20 * (retry_round + 1), deadline):
-                    break
-                extra_by_row = {row_num: extra for row_num, _t, extra in batch}
-                retry_batch = [(r['row_num'], r['magnet'], extra_by_row.get(r['row_num'], []))
-                               for r in failed]
-                retry_results_list, pool_broken = _run_batch(
-                    executor, retry_batch, deadline, cache)
-                retry_results = {r['row_num']: r for r in retry_results_list}
-                merged = []
-                for r in results:
-                    if r['row_num'] in retry_results:
-                        _cleanup_temp_files([r])
-                        merged.append(retry_results[r['row_num']])
-                    else:
-                        merged.append(r)
-                results = merged
-
-            still_failed = [r for r in results if r['status'] in _TRANSIENT_STATUSES]
-            if still_failed:
-                state = progress_manager.get_file_state(file_path)
-                state['blocked_runs'] = (state.get('blocked_runs') or 0) + 1
-                state['last_modified'] = datetime.now().isoformat()
-                if state['blocked_runs'] < MAX_BLOCKED_RUNS:
-                    progress_manager.save_state()
-                    print(f"  ⏸ {len(still_failed)} 行仍临时失败，整批不保存、进度不推进，"
-                          f"下次运行重试（连续第 {state['blocked_runs']}/{MAX_BLOCKED_RUNS} 次）")
-                    _cleanup_temp_files(results)
-                    return processed_count, 'blocked'
-                failed_row_nums = [r['row_num'] for r in still_failed]
-                state.setdefault('failed_rows', [])
-                state.setdefault('failed_batches', [])
-                for n in failed_row_nums:
-                    if n not in state['failed_rows']:
-                        state['failed_rows'].append(n)
-                if batch_num not in state['failed_batches']:
-                    state['failed_batches'].append(batch_num)
-                # 记录失败批次的精确起始下标，--retry-failed 回退不用估算
-                starts = state.setdefault('failed_batch_starts', {})
-                starts[str(batch_num)] = start_row + batch_start
-                print(f"  ⚠️ 连续 {MAX_BLOCKED_RUNS} 次运行被临时失败挡住，"
-                      f"以下行记 Error/缺图并推进（可用 --retry-failed 重做）: {failed_row_nums}")
-                progress_manager.save_state()
-
-            try:
-                batch_filename = save_batch_to_file(results, headers, batch_num,
-                                                    output_dir, base_name)
-            except Exception as e:
-                print(f"  ❌ 批次保存失败，进度不推进，下次运行重试: {e}")
-                _cleanup_temp_files(results)
-                return processed_count, 'blocked'
-
-            processed_count += len(batch)
-            progress_manager.update_file_state(
-                file_path,
-                start_row + processed_count,
-                total_rows,
-                completed=False,
-                batch_num=batch_num
-            )
-            print(f"  💾 进度已保存: {start_row + processed_count}/{total_rows}")
-
-            if not git_commit_files(output_dir, batch_filename):
-                print(f"  ⚠️ 批次 {batch_filename} 未推送成功；若最终提交也失败，"
-                      f"下次运行将重做该批（进度与批次同提交，不会错位）")
-
+                break
+            ensure_executor()
+            print(f"\n  ▶ 处理下标 {next_index}-{next_index + len(chunk) - 1}"
+                  f"（{len(chunk)} 行）")
+            results, pool_broken = _run_batch(executor, chunk, deadline, cache)
+            ck_rows = []
+            for result in results:
+                ck_rows.append(_result_to_checkpoint_row(result, ck_dir, next_index))
             _cleanup_temp_files(results)
-            batch_num += 1
-            if pool_broken:
-                executor.shutdown(wait=False, cancel_futures=True)
-                executor = ProcessPoolExecutor(max_workers=MAX_WORKERS)
-                pool_broken = False
+            for row in ck_rows:
+                if row['state'] == 'pending' and row['attempts'] >= MAX_ROW_ATTEMPTS:
+                    _mark_exhausted(row)
+            _save_checkpoint(ck_dir, next_index, ck_rows)
+            chunks[next_index] = ck_rows
+            next_index += len(chunk)
+            state['next_index'] = next_index
+            state['total_rows'] = total_rows
+            state['last_modified'] = datetime.now().isoformat()
+            progress_manager.save_state()
+            pending_n = sum(1 for r in ck_rows if r['state'] == 'pending')
+            print(f"  💾 检查点已保存（下标至 {next_index}，其中待重试 {pending_n} 行）")
+            git_commit_files(output_dir)
+            try_finalize_blocks()
     finally:
         executor.shutdown(wait=False, cancel_futures=True)
 
-    total_processed = start_row + processed_count
-    if total_processed >= total_rows:
+    if finalized >= total_rows:
         progress_manager.mark_file_processed(file_path)
         print(f"  ✓ 文件 {file_path.name} 处理完成！")
-        return processed_count, 'done'
+        return finalized_this_run, 'done'
 
-    print(f"  ⏳ 文件 {file_path.name} 部分完成: {total_processed}/{total_rows}")
-    return processed_count, 'partial_time'
+    pending_total = sum(1 for rows_ in chunks.values() for r in rows_
+                        if r['state'] == 'pending')
+    if pending_total and next_index >= total_rows:
+        print(f"  ⏸ {file_path.name} 还有 {pending_total} 行待重试，下一轮继续")
+        return finalized_this_run, 'pending_retry'
+    print(f"  ⏳ 文件 {file_path.name} 部分完成: 定稿 {finalized}/{total_rows}，"
+          f"检查点至 {next_index}，待重试 {pending_total} 行")
+    return finalized_this_run, 'partial_time'
 
 
 # ============================================================
@@ -1661,18 +1887,18 @@ def main(argv=None):
 
     print("=" * 60)
     print("磁力链接批量处理器 - GitHub Actions 版本")
-    print("  跨行多进程 + 行内多线程 + 全局限速 + 阶段性保存 + 结果缓存")
+    print("  跨行多进程 + 行内多线程 + 全局限速 + 100行检查点 + 1000行一文件")
     print("=" * 60)
     print(f"运行时间: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
     if retry_failed:
-        print("模式: 重做 failed_rows 所在批次 (--retry-failed)")
+        print("模式: 重做重试满10次被标注行所在文件 (--retry-failed)")
     print()
 
     print("当前配置:")
-    print(f"  BATCH_SIZE: {BATCH_SIZE} 行/批次（每批保存一个 Excel 文件）")
+    print(f"  CHUNK_SIZE: {CHUNK_SIZE} 行保存一次检查点，FILE_ROWS: {FILE_ROWS} 行一个文件")
     print(f"  MAX_WORKERS: {MAX_WORKERS} 跨行并行进程")
     print(f"  SCREENSHOT_THREADS: {SCREENSHOT_THREADS} 行内截图并行线程")
-    print(f"  API_RATE_LIMIT: {API_RATE_LIMIT} 次/分钟（官方限制 5，留冗余）")
+    print(f"  API_RATE_LIMIT: {API_RATE_LIMIT} 次/分钟（自限速；whatslink 配额未公布）")
     print(f"  API_MAX_RETRIES: {API_MAX_RETRIES} 次（429 指数退避，5xx 线性退避）")
     print(f"  MAX_RETRIES: {MAX_RETRIES} 次（图片下载）")
     print(f"  MAX_RUN_TIME: {MAX_RUN_TIME} 分钟（全部文件合计）")
@@ -1731,7 +1957,7 @@ def main(argv=None):
                 print(f"  累计处理: {progress_manager.get_total_processed()} 行")
                 print("=" * 60)
                 return
-            elif status == 'blocked':
+            elif status in ('blocked', 'pending_retry'):
                 blocked_files.append(file_path.name)
             elif status == 'read_error':
                 read_error_files.append(file_path.name)
@@ -1741,10 +1967,10 @@ def main(argv=None):
     print("\n" + "=" * 60)
     print("🎉 本次运行结束")
     print(f"  处理行数: {total_processed}")
-    print(f"  缓存命中节省的 API 查询: 见各批次日志（缓存条目 {len(cache.entries)}）")
+    print(f"  本轮缓存条目: {len(cache.entries)}（重复链接未重复调用 API）")
     print(f"  输出目录: {output_dir}")
     if blocked_files:
-        print(f"  ⏸ 被临时失败挡住、下次运行重试的文件: {blocked_files}")
+        print(f"  ⏸ 有待重试行、下一轮继续的文件: {blocked_files}")
     if read_error_files:
         print(f"  ❌ 读取失败、内容变更后自动重试的文件: {read_error_files}")
     print("=" * 60)
