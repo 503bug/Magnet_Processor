@@ -53,7 +53,7 @@ def _env_int(name, default, lo, hi):
 
 # ========== 用户可调配置 ==========
 CHUNK_SIZE = 100                # 每处理 100 行保存一次检查点（断点续传粒度）
-FILE_ROWS = 1000                # 每 1000 行保存一个输出 Excel 文件
+FILE_ROWS = 2000                # 每 2000 行保存一个输出 Excel 文件
 BATCH_SIZE = CHUNK_SIZE         # 兼容旧引用
 MAX_RETRIES = 5                 # 图片下载重试次数
 API_MAX_RETRIES = 8             # API 请求重试次数（比图片更多，因为 429 是常态）
@@ -1628,7 +1628,7 @@ def process_single_file(file_path, base_name, output_dir, progress_manager,
     """
     处理单个 Excel 文件：
     - 每 CHUNK_SIZE(100) 行处理后保存检查点并提交 Git（断点续传）
-    - 每 FILE_ROWS(1000) 行合并保存一个输出 Excel，删除该段检查点
+    - 每 FILE_ROWS(2000) 行合并保存一个输出 Excel，删除该段检查点
     - API 明确返回无此资源：立即标注 Error（无此资源），不重试
     - 临时失败行留在检查点待重试，下一轮运行再试；累计满
       MAX_ROW_ATTEMPTS(10) 次仍失败则标注 Error（重试10次仍失败）
@@ -1706,7 +1706,7 @@ def process_single_file(file_path, base_name, output_dir, progress_manager,
             print("  ♻️ 进程池已重建")
 
     def try_finalize_blocks():
-        """把已完整覆盖且无待重试行的 1000 行段合并成输出文件。"""
+        """把已完整覆盖且无待重试行的 2000 行段合并成输出文件。"""
         nonlocal finalized, finalized_this_run
         while finalized < total_rows:
             block_end = min(finalized + FILE_ROWS, total_rows)
@@ -1889,7 +1889,7 @@ def main(argv=None):
 
     print("=" * 60)
     print("磁力链接批量处理器 - GitHub Actions 版本")
-    print("  跨行多进程 + 行内多线程 + 全局限速 + 100行检查点 + 1000行一文件")
+    print("  跨行多进程 + 行内多线程 + 全局限速 + 100行检查点 + 2000行一文件")
     print("=" * 60)
     print(f"运行时间: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
     if retry_failed:
