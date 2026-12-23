@@ -2,24 +2,37 @@
 import requests
 import xlsxwriter
 from openpyxl import load_workbook
-from PIL import Image as PILImage, UnidentifiedImageError
-import io
+from PIL import Image as PILImage, ImageOps, UnidentifiedImageError
 import tempfile
 import os
 import time
+import sys
 import json
 import hashlib
+import shutil
 import subprocess
 import threading
 import re
-from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor, as_completed
-from datetime import datetime
+import ipaddress
+from concurrent.futures import (
+    ProcessPoolExecutor, ThreadPoolExecutor, as_completed, TimeoutError as FutureTimeoutError,
+)
+try:
+    from concurrent.futures import BrokenExecutor
+except ImportError:  # 极旧版本兜底
+    BrokenExecutor = RuntimeError
+from datetime import datetime, date
 from pathlib import Path
+from urllib.parse import urlparse, urljoin
 
 try:
     import fcntl
-except ImportError:  # Windows 本地运行没有 fcntl，限速器退化为进程内锁
+except ImportError:  # Windows
     fcntl = None
+try:
+    import msvcrt
+except ImportError:  # 非 Windows
+    msvcrt = None
 
 try:
     import xlrd
@@ -41,7 +54,7 @@ def _env_int(name, default, lo, hi):
 BATCH_SIZE = 50                 # 每批处理行数（处理满 50 行立即保存一个 Excel 文件）
 MAX_RETRIES = 5                 # 图片下载重试次数
 API_MAX_RETRIES = 8             # API 请求重试次数（比图片更多，因为 429 是常态）
-TIMEOUT = 20                    # 请求超时（秒）
+TIMEOUT = 20                    # 请求读超时（秒）
 DEFAULT_COL_WIDTH = 80          # 截图列宽（字符数）
 DEFAULT_ROW_HEIGHT = 274        # 截图行高（磅）
 JPEG_QUALITY = 85               # JPEG 压缩质量
@@ -49,7 +62,7 @@ MAX_RUN_TIME = _env_int('MAX_RUN_TIME', 330, 1, 24 * 60)  # 单次最大运行�
 
 # ========== 并行 & 限速配置 ==========
 MAX_WORKERS = _env_int('MAX_WORKERS', 4, 1, 16)                 # 跨行进程数
-SCREENSHOT_THREADS = _env_int('SCREENSHOT_THREADS', 6, 1, 32)   # 行内截图并行线程数
+SCREENSHOT_THREADS = _env_int('SCREENSHOT_THREADS', 4, 1, 32)   # 行内截图并行线程数
 API_RATE_LIMIT = _env_int('API_RATE_LIMIT', 4, 1, 600)          # 每分钟最大 API 请求数（官方 5，留冗余用 4）
 API_RATE_WINDOW = 60                                            # 限速时间窗口（秒）
 
@@ -61,17 +74,39 @@ API_REQUEST_DELAY = 0.3         # 每次 API 请求前的固定小延迟（秒�
 IMAGE_BACKOFF_429_BASE = 10     # 图片 429 基础退避秒数（线性增长）
 
 # ========== 失败处理 ==========
-BATCH_TRANSIENT_RETRIES = 2     # 一批内临时失败行（限速/超时/5xx）的额外重试轮数
-MAX_BLOCKED_RUNS = 5            # 同一批连续被临时失败挡住的运行次数上限，超过后记 Error 并推进，避免永久卡死
+BATCH_TRANSIENT_RETRIES = 2     # 一批内临时失败行的额外重试轮数
+MAX_BLOCKED_RUNS = 5            # 同一批连续被临时失败挡住的运行次数上限，超过后记 Error 并推进
 MAX_IMAGE_BYTES = 20 * 1024 * 1024   # 单张截图下载大小上限
-MAX_IMAGE_PIXELS = 60_000_000        # 单张截图像素上限（防解压炸弹）
+MAX_IMAGE_PIXELS = 40_000_000        # 单张截图像素上限（防解压炸弹）
+MAX_SCREENSHOTS = 10                 # 每行最多嵌入的截图数
+IMAGE_TOTAL_TIMEOUT = 60             # 单张截图下载总时长上限（秒，防涓流慢响应）
 # ======================================
 
 PILImage.MAX_IMAGE_PIXELS = MAX_IMAGE_PIXELS
 
 MAGNET_RE = re.compile(r'magnet:\?[^\s]+', re.IGNORECASE)
+MAGNET_HASH_RE = re.compile(r'urn:btih:([a-zA-Z0-9]+)', re.IGNORECASE)
 EXCEL_SUFFIXES = {'.xlsx', '.xlsm', '.xls'}
 DEFAULT_HEADERS = ["链接", "Resource Name", "Number of Files", "Total File Size"]
+
+
+def magnet_key(cell_text):
+    """磁力链接的去重键：优先用 btih hash（小写），否则用完整链接小写；无链接返回 None。"""
+    match = MAGNET_RE.search(cell_text or '')
+    if not match:
+        return None
+    link = match.group(0).rstrip(')]}>,，。;；')
+    hash_match = MAGNET_HASH_RE.search(link)
+    if hash_match:
+        return 'btih:' + hash_match.group(1).lower()
+    return link.lower()
+
+
+def extract_magnet(cell_text):
+    match = MAGNET_RE.search(cell_text or '')
+    if not match:
+        return None
+    return match.group(0).rstrip(')]}>,，。;；')
 
 
 # ============================================================
@@ -79,34 +114,53 @@ DEFAULT_HEADERS = ["链接", "Resource Name", "Number of Files", "Total File Siz
 # ============================================================
 class GlobalRateLimiter:
     """
-    跨进程共享的限速器。
-    使用文件锁（fcntl.flock，Windows 上退化为进程内锁）保证原子性，
-    通过 JSON 文件记录最近的请求时间戳，实现滑动窗口限速。
-    限速器自身异常时重试而不是直接放行，避免瞬间打爆 API；
-    连续多次异常后才放行，避免死锁卡死整个任务。
+    跨进程共享的限速器。文件锁：Linux fcntl / Windows msvcrt。
+    异常时重试而不是直接放行；连续多次异常后才放行，避免卡死。
+    acquire(deadline) 在等待会超过截止时间时返回 False，调用方按临时失败处理，
+    保证一批不会无限拖过运行上限。
     """
 
     def __init__(self, rate=None, window=None, state_file=None):
         self.rate = max(1, rate if rate is not None else API_RATE_LIMIT)
         self.window = window if window is not None else API_RATE_WINDOW
         if state_file is None:
-            state_file = str(Path(tempfile.gettempdir()) / "whatslink_rate_limit.json")
+            user = os.environ.get('USER') or os.environ.get('USERNAME') or 'default'
+            state_file = str(Path(tempfile.gettempdir())
+                             / f"whatslink_rate_limit_{user}.json")
         self.state_file = Path(state_file)
         self.lock_file = self.state_file.with_suffix('.lock')
         self._thread_lock = threading.Lock()
 
-    def acquire(self):
-        """阻塞直到获取一个令牌（可安全发出一次 API 请求）"""
+    def _lock(self):
+        handle = open(self.lock_file, 'a+')
+        if fcntl is not None:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+        elif msvcrt is not None:
+            handle.seek(0)
+            msvcrt.locking(handle.fileno(), msvcrt.LK_LOCK, 1)
+        return handle
+
+    def _unlock(self, handle):
+        try:
+            if fcntl is not None:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+            elif msvcrt is not None:
+                handle.seek(0)
+                msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+        finally:
+            handle.close()
+
+    def acquire(self, deadline=None):
+        """阻塞直到获取令牌返回 True；等待会超过 deadline 时返回 False。"""
         errors = 0
         while True:
+            if deadline is not None and time.time() >= deadline:
+                return False
             sleep_time = 0.0
             try:
                 with self._thread_lock:
-                    lock_handle = None
+                    lock_handle = self._lock()
                     try:
-                        if fcntl is not None:
-                            lock_handle = open(self.lock_file, 'a+')
-                            fcntl.flock(lock_handle.fileno(), fcntl.LOCK_EX)
                         now = time.time()
                         timestamps = []
                         if self.state_file.exists():
@@ -115,41 +169,37 @@ class GlobalRateLimiter:
                                     data = json.load(f)
                                 timestamps = sorted(
                                     t for t in data.get('timestamps', [])
-                                    if isinstance(t, (int, float)) and now - t < self.window
+                                    if isinstance(t, (int, float))
+                                    and 0 <= now - t < self.window
                                 )
                             except (json.JSONDecodeError, IOError, ValueError, AttributeError):
                                 timestamps = []
 
                         if len(timestamps) < self.rate:
                             timestamps.append(now)
-                            # 原子写：先写临时文件再替换，写失败抛错走重试，不假装已记录
-                            tmp_path = self.state_file.with_suffix('.tmp')
+                            tmp_path = self.state_file.with_name(
+                                f"{self.state_file.stem}.{os.getpid()}.tmp")
                             with open(tmp_path, 'w') as f:
                                 json.dump({'timestamps': timestamps}, f)
                             os.replace(tmp_path, self.state_file)
-                            return
+                            return True
                         sleep_time = self.window - (now - timestamps[0]) + 0.05
                     finally:
-                        if lock_handle is not None:
-                            try:
-                                fcntl.flock(lock_handle.fileno(), fcntl.LOCK_UN)
-                            finally:
-                                lock_handle.close()
+                        self._unlock(lock_handle)
             except Exception as e:
                 errors += 1
                 print(f"  ⚠️ 限速器异常 ({errors}/10): {e}")
                 if errors >= 10:
                     print("  ⚠️ 限速器连续异常，本次放行以避免卡死")
-                    time.sleep(self.window / self.rate)
-                    return
-                time.sleep(min(5.0, self.window / self.rate))
-                continue
+                    return True
+                sleep_time = min(5.0, self.window / self.rate)
 
             if sleep_time > 0:
+                if deadline is not None and time.time() + sleep_time > deadline:
+                    return False
                 time.sleep(sleep_time)
 
 
-# 每个进程独享的限速器实例（fork 后 PID 变化时会重建）
 _rate_limiter = None
 _rate_limiter_pid = None
 _rate_limiter_lock = threading.Lock()
@@ -189,14 +239,25 @@ def format_size(size_bytes):
         return f"{size_bytes / 1024 ** 4:.2f} TB"
 
 
-def get_magnet_info(magnet_link):
+def _sleep_until(wait, deadline):
+    """睡 wait 秒但不超过 deadline；已过 deadline 返回 False。"""
+    if deadline is not None:
+        remaining = deadline - time.time()
+        if remaining <= 0:
+            return False
+        wait = min(wait, remaining)
+    if wait > 0:
+        time.sleep(wait)
+    return deadline is None or time.time() < deadline
+
+
+def get_magnet_info(magnet_link, deadline=None):
     """
     调用 whatslink.info API 获取磁力信息。
-
     返回 (info, transient)：
       - 成功：(info_dict, False)
-      - 永久失败（4xx、API 返回 error、响应结构非法）：(None, False)，该行记 Error 并推进
-      - 临时失败（429/5xx/超时/连接错误重试耗尽）：(None, True)，该批不推进进度，下次运行重试
+      - 永久失败（4xx、API error、响应非法）：(None, False)
+      - 临时失败（429/5xx/超时重试耗尽，或超过运行截止时间）：(None, True)
     """
     url = "https://whatslink.info/api/v1/link"
     params = {"url": magnet_link}
@@ -208,36 +269,38 @@ def get_magnet_info(magnet_link):
     last_error = None
     for attempt in range(API_MAX_RETRIES):
         last_attempt = attempt == API_MAX_RETRIES - 1
-        # 每次尝试前都走全局限速器（跨进程 4/min）
-        get_rate_limiter().acquire()
-
-        # 额外固定小延迟，避免多进程瞬时打爆服务器
+        if deadline is not None and time.time() >= deadline:
+            print("    ⏸ 已达运行截止时间，API 请求放弃，该批稍后重试")
+            return None, True
+        if not get_rate_limiter().acquire(deadline):
+            print("    ⏸ 已达运行截止时间，API 请求放弃，该批稍后重试")
+            return None, True
         if API_REQUEST_DELAY > 0:
             time.sleep(API_REQUEST_DELAY)
 
         try:
-            resp = requests.get(url, params=params, headers=headers, timeout=TIMEOUT)
+            resp = requests.get(url, params=params, headers=headers,
+                                timeout=(5, TIMEOUT))
 
-            # --- 429：指数退避 ---
             if resp.status_code == 429:
                 last_error = "HTTP 429"
                 if not last_attempt:
                     wait = min(API_BACKOFF_429_BASE * (2 ** attempt), API_BACKOFF_429_MAX)
                     print(f"    ⏸ API 429 限速，等待 {wait}s 后重试 ({attempt + 1}/{API_MAX_RETRIES})")
-                    time.sleep(wait)
+                    if not _sleep_until(wait, deadline):
+                        return None, True
                 continue
 
-            # --- 5xx：线性退避 ---
             if resp.status_code >= 500:
                 last_error = f"HTTP {resp.status_code}"
                 if not last_attempt:
                     wait = API_BACKOFF_5XX_BASE * (attempt + 1)
                     print(f"    ⏸ API {resp.status_code} 服务端错误，等待 {wait}s 后重试 "
                           f"({attempt + 1}/{API_MAX_RETRIES})")
-                    time.sleep(wait)
+                    if not _sleep_until(wait, deadline):
+                        return None, True
                 continue
 
-            # --- 其它 4xx（如 400/404）：永久失败，不重试 ---
             if resp.status_code >= 400:
                 print(f"    ❌ API HTTP {resp.status_code}（不可重试）: {resp.text[:150]}")
                 return None, False
@@ -263,7 +326,6 @@ def get_magnet_info(magnet_link):
                 count = 0
             size_str = format_size(data.get("size") or 0)
 
-            # screenshots 可能是 JSON null 或非列表，统一兜底
             raw_screenshots = data.get("screenshots")
             if not isinstance(raw_screenshots, list):
                 raw_screenshots = []
@@ -274,6 +336,9 @@ def get_magnet_info(magnet_link):
                         "time": item.get("time", 0),
                         "screenshot": item.get("screenshot", "")
                     })
+            if len(screenshots) > MAX_SCREENSHOTS:
+                print(f"    ⚠️ 截图数量 {len(screenshots)} 超过上限，只取前 {MAX_SCREENSHOTS} 张")
+                screenshots = screenshots[:MAX_SCREENSHOTS]
 
             return {
                 "name": name,
@@ -285,11 +350,10 @@ def get_magnet_info(magnet_link):
         except (requests.exceptions.Timeout, requests.exceptions.ConnectionError) as e:
             last_error = type(e).__name__
             print(f"    ⏱ API {last_error} ({attempt + 1}/{API_MAX_RETRIES})")
-            if not last_attempt:
-                time.sleep(5)
+            if not last_attempt and not _sleep_until(5, deadline):
+                return None, True
 
         except requests.exceptions.RequestException as e:
-            # InvalidURL / TooManyRedirects 等重试也不会好
             print(f"    ❌ API 请求不可重试异常: {e}")
             return None, False
 
@@ -297,64 +361,123 @@ def get_magnet_info(magnet_link):
     return None, True
 
 
-def download_and_convert_to_jpeg(url, quality=JPEG_QUALITY, max_retries=MAX_RETRIES, timeout=TIMEOUT):
+def _is_safe_image_url(url):
+    """只允许 http/https 公网地址，挡住 API 返回的内网/本机截图 URL（SSRF）。"""
+    try:
+        parsed = urlparse(url)
+    except Exception:
+        return False
+    if parsed.scheme not in ('http', 'https') or not parsed.hostname:
+        return False
+    host = parsed.hostname.lower()
+    if host in ('localhost',) or host.endswith(('.local', '.internal', '.lan')):
+        return False
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return True  # 普通域名
+    return not (ip.is_private or ip.is_loopback or ip.is_link_local
+                or ip.is_reserved or ip.is_multicast or ip.is_unspecified)
+
+
+def download_and_convert_to_jpeg(url, quality=JPEG_QUALITY, max_retries=MAX_RETRIES,
+                                 timeout=TIMEOUT, deadline=None):
     """
-    下载图片并转换为 JPEG，返回临时文件路径；失败返回 None。
-    - 流式下载并限制大小，防大图吃内存
-    - P/LA/RGBA/CMYK 等模式统一转 RGB（带透明度的先合成到白底）
-    - 图片内容本身非法（非图片/像素过大）是确定性失败，不重试
+    下载图片并转换为 JPEG。返回 (临时文件路径或 None, 是否临时失败)。
+    - URL 安全校验 + 手动跟随重定向并逐跳校验
+    - 流式下载到临时文件（不占内存），限大小与总时长
+    - P/LA/RGBA/CMYK 统一转 RGB，EXIF 方向校正
+    - 内容非法是确定性失败，不重试；429/5xx/超时是临时失败
     """
+    if not _is_safe_image_url(url):
+        print(f"    ❌ 截图 URL 不安全或不支持，跳过: {str(url)[:120]}")
+        return None, False
+
     last_error = None
     for attempt in range(max_retries):
         last_attempt = attempt == max_retries - 1
+        if deadline is not None and time.time() >= deadline:
+            return None, True
+        download_path = None
         try:
-            with requests.get(url, timeout=timeout, stream=True) as resp:
+            current_url = url
+            resp = None
+            for _redirect in range(4):
+                resp = requests.get(current_url, timeout=(5, timeout),
+                                    stream=True, allow_redirects=False)
+                if resp.status_code in (301, 302, 303, 307, 308):
+                    location = resp.headers.get('Location')
+                    resp.close()
+                    if not location:
+                        return None, False
+                    current_url = urljoin(current_url, location)
+                    if not _is_safe_image_url(current_url):
+                        print(f"    ❌ 截图重定向到不安全地址，跳过: {current_url[:120]}")
+                        return None, False
+                    continue
+                break
+
+            with resp:
                 if resp.status_code == 429:
                     last_error = "HTTP 429"
                     if not last_attempt:
                         wait = IMAGE_BACKOFF_429_BASE * (attempt + 1)
                         print(f"    ⏸ 图片 429 限速，等待 {wait}s ({attempt + 1}/{max_retries})")
-                        time.sleep(wait)
+                        if not _sleep_until(wait, deadline):
+                            return None, True
                     continue
-
                 if resp.status_code >= 500:
                     last_error = f"HTTP {resp.status_code}"
                     if not last_attempt:
                         wait = 3 * (attempt + 1)
                         print(f"    ⏸ 图片 {resp.status_code} 服务端错误，等待 {wait}s "
                               f"({attempt + 1}/{max_retries})")
-                        time.sleep(wait)
+                        if not _sleep_until(wait, deadline):
+                            return None, True
                     continue
-
                 if resp.status_code >= 400:
                     print(f"    ❌ 图片 HTTP {resp.status_code}（不可重试），跳过")
-                    return None
+                    return None, False
 
                 content_length = resp.headers.get('Content-Length')
                 if content_length and content_length.isdigit() \
                         and int(content_length) > MAX_IMAGE_BYTES:
                     print(f"    ❌ 图片过大 ({int(content_length)} 字节)，跳过")
-                    return None
+                    return None, False
 
-                chunks = []
+                fd, download_path = tempfile.mkstemp(suffix='.img')
                 downloaded = 0
-                for chunk in resp.iter_content(chunk_size=65536):
-                    downloaded += len(chunk)
-                    if downloaded > MAX_IMAGE_BYTES:
-                        print(f"    ❌ 图片下载超过 {MAX_IMAGE_BYTES} 字节上限，跳过")
-                        return None
-                    chunks.append(chunk)
-                content = b''.join(chunks)
+                started = time.time()
+                with os.fdopen(fd, 'wb') as out_file:
+                    for chunk in resp.iter_content(chunk_size=65536):
+                        downloaded += len(chunk)
+                        if downloaded > MAX_IMAGE_BYTES:
+                            print(f"    ❌ 图片下载超过 {MAX_IMAGE_BYTES} 字节上限，跳过")
+                            os.unlink(download_path)
+                            return None, False
+                        if time.time() - started > IMAGE_TOTAL_TIMEOUT:
+                            print(f"    ❌ 图片下载超过 {IMAGE_TOTAL_TIMEOUT}s 总时长，跳过")
+                            os.unlink(download_path)
+                            return None, True
+                        if deadline is not None and time.time() >= deadline:
+                            os.unlink(download_path)
+                            return None, True
+                        out_file.write(chunk)
 
             try:
-                img = PILImage.open(io.BytesIO(content))
+                img = PILImage.open(download_path)
                 if img.width * img.height > MAX_IMAGE_PIXELS:
                     print(f"    ❌ 图片像素过大 ({img.width}x{img.height})，跳过")
-                    return None
+                    return None, False
                 img.load()
+                img = ImageOps.exif_transpose(img)
             except (UnidentifiedImageError, PILImage.DecompressionBombError) as e:
                 print(f"    ❌ 图片内容非法（不可重试）: {e}")
-                return None
+                return None, False
+            finally:
+                if download_path and os.path.exists(download_path):
+                    os.unlink(download_path)
+                    download_path = None
 
             if img.mode in ('RGBA', 'LA') or (img.mode == 'P' and 'transparency' in img.info):
                 rgba = img.convert('RGBA')
@@ -374,50 +497,54 @@ def download_and_convert_to_jpeg(url, quality=JPEG_QUALITY, max_retries=MAX_RETR
                 except Exception:
                     pass
                 raise
-            return tmp_path
+            return tmp_path, False
 
         except (requests.exceptions.Timeout, requests.exceptions.ConnectionError) as e:
             last_error = type(e).__name__
-            if not last_attempt:
-                time.sleep(2)
+            if download_path and os.path.exists(download_path):
+                os.unlink(download_path)
+            if not last_attempt and not _sleep_until(2, deadline):
+                return None, True
         except requests.exceptions.RequestException as e:
             print(f"    ❌ 图片请求不可重试异常: {e}")
-            return None
+            return None, False
         except Exception as e:
-            # 保存/转换阶段的确定性错误，重试结果相同
             print(f"    ❌ 图片转换失败（不可重试）: {e}")
-            return None
+            return None, False
 
-    print(f"    ❌ 图片下载最终失败（已重试 {max_retries} 次）: {last_error}")
-    return None
+    print(f"    ❌ 图片下载临时失败（已重试 {max_retries} 次）: {last_error}")
+    return None, True
 
 
-def download_screenshots_parallel(urls, max_threads=None):
+def download_screenshots_parallel(urls, max_threads=None, deadline=None):
     """
-    并行下载一行内的所有截图（线程池），返回临时文件路径列表，
-    顺序与 urls 一致（失败的跳过，不打乱其余顺序）。
+    并行下载一行内的所有截图，保持顺序。
+    返回 (临时文件路径列表, 临时失败数量)。永久失败的图直接缺失不计数。
     """
     if not urls:
-        return []
-
+        return [], 0
     if max_threads is None:
         max_threads = SCREENSHOT_THREADS
 
     results = {}
+    transient_failures = 0
     with ThreadPoolExecutor(max_workers=max_threads) as tpe:
         future_to_index = {
-            tpe.submit(download_and_convert_to_jpeg, u): i
+            tpe.submit(download_and_convert_to_jpeg, u, deadline=deadline): i
             for i, u in enumerate(urls)
         }
         for future in as_completed(future_to_index):
             index = future_to_index[future]
             try:
-                path = future.result()
+                path, transient = future.result()
                 if path:
                     results[index] = path
+                elif transient:
+                    transient_failures += 1
             except Exception as e:
                 print(f"    截图下载异常: {e}")
-    return [results[i] for i in sorted(results)]
+                transient_failures += 1
+    return [results[i] for i in sorted(results)], transient_failures
 
 
 def get_file_hash(file_path):
@@ -433,10 +560,9 @@ def get_file_hash(file_path):
 
 def git_commit_files(output_dir, batch_filename):
     """
-    提交指定批次文件和进度文件到 Git（带 push 重试）。
-    只 add 这一个批次文件，不用通配符，避免误提交其他输入文件的同号批次。
-    返回 True 表示已推送；False 表示本次没推上去——批次与进度在同一个
-    提交里，要么一起推上去、要么一起留在本地，下次运行重做该批，不会错位。
+    提交批次文件、进度文件以及 Output 目录内的删除到 Git（带 push 重试）。
+    删除也要暂存（git add -A 限定批次/进度路径），否则旧批次会残留在仓库。
+    批次与进度同提交，要么一起推上去、要么一起留在本地，下次运行重做该批。
     """
     try:
         if subprocess.run(['git', 'rev-parse', '--is-inside-work-tree'],
@@ -450,6 +576,9 @@ def git_commit_files(output_dir, batch_filename):
                         'github-actions[bot]@users.noreply.github.com'],
                        check=False, capture_output=True)
 
+        # 暂存 Output 下批次文件的增删改（pathspec glob 不匹配子目录）
+        subprocess.run(['git', 'add', '-A', '--', f':(glob){output_dir}/*.xlsx'],
+                       check=False, capture_output=True)
         for path in [output_dir / '.progress.json', output_dir / batch_filename]:
             if path.exists():
                 add = subprocess.run(['git', 'add', '-f', str(path)],
@@ -479,7 +608,6 @@ def git_commit_files(output_dir, batch_filename):
                 rebase = subprocess.run(['git', 'pull', '--rebase'],
                                         capture_output=True, text=True)
                 if rebase.returncode != 0:
-                    # 冲突时中止 rebase，恢复仓库状态，避免后续提交全部静默失败
                     subprocess.run(['git', 'rebase', '--abort'], capture_output=True)
                     print(f"  ⚠️ git pull --rebase 冲突，已中止 rebase: "
                           f"{rebase.stderr.strip()[:200]}")
@@ -499,16 +627,15 @@ def git_commit_files(output_dir, batch_filename):
 # ============================================================
 def _process_row_worker(args):
     """
-    单个进程处理一行：
-      1. 从单元格文本中提取磁力链接（容忍前后有其它文字、大小写）
-      2. 调用 API 获取信息（通过全局限速器保证 <= 4 次/分钟）
-      3. 行内并行下载并转换所有截图（线程池，保持顺序）
-    result['status']: ok / invalid / error_permanent / error_transient
+    单个进程处理一行。args: (单元格文本, Excel行号, 截止时间戳或 None)
+    result['status']: ok / invalid / error_permanent / error_transient / screenshot_transient
+    screenshot_transient 表示信息已拿到但有截图临时失败，整行按临时失败重试补图。
     """
-    cell_text, row_num = args
+    cell_text, row_num, deadline = args
 
     result = {
         'magnet': cell_text,
+        'magnet_key': magnet_key(cell_text),
         'name': '',
         'count': '',
         'size': '',
@@ -519,13 +646,13 @@ def _process_row_worker(args):
         'extra': [],
     }
 
-    match = MAGNET_RE.search(cell_text or '')
-    if not match:
+    link = extract_magnet(cell_text)
+    if not link:
         result['name'] = "Invalid Link"
         result['status'] = 'invalid'
         return result
 
-    info, transient = get_magnet_info(match.group(0))
+    info, transient = get_magnet_info(link, deadline=deadline)
     if not info:
         result['name'] = "Error"
         result['status'] = 'error_transient' if transient else 'error_permanent'
@@ -540,7 +667,11 @@ def _process_row_worker(args):
         s.get("screenshot") for s in info.get("screenshots", [])
         if s.get("screenshot")
     ]
-    result['temp_files'] = download_screenshots_parallel(screenshot_urls)
+    temp_files, transient_failures = download_screenshots_parallel(
+        screenshot_urls, deadline=deadline)
+    result['temp_files'] = temp_files
+    if transient_failures:
+        result['status'] = 'screenshot_transient'
 
     return result
 
@@ -617,15 +748,20 @@ class ProgressManager:
                 'batches_created': [],
                 'blocked_runs': 0,
                 'failed_rows': [],
+                'failed_batches': [],
                 'read_error_hash': '',
+                'base_name': '',
+                'batch_size': BATCH_SIZE,
             }
         return self.state[file_key]
 
     def reset_file_state(self, file_path, file_hash=''):
-        """重置某文件的进度（内容变更时），返回新的状态字典。"""
+        """重置某文件的进度（内容变更时），保留 base_name 命名连续性。"""
+        old_base = self.peek_file_state(file_path).get('base_name', '')
         self.state.pop(str(file_path), None)
         state = self.get_file_state(file_path)
         state['file_hash'] = file_hash
+        state['base_name'] = old_base
         return state
 
     def update_file_state(self, file_path, processed_rows, total_rows=None,
@@ -637,6 +773,7 @@ class ProgressManager:
         if completed:
             state['completed'] = True
         state['blocked_runs'] = 0
+        state['batch_size'] = BATCH_SIZE
         state['last_modified'] = datetime.now().isoformat()
         if batch_num is not None:
             if batch_num not in state.setdefault('batches_created', []):
@@ -676,13 +813,8 @@ def get_excel_files(input_dir):
 
 
 def _natural_sort_key(path: Path):
-    """
-    按文件名做自然数字排序：
-      File_000.xlsx < File_001.xlsx < File_009.xlsx < File_010.xlsx < File_100.xlsx
-    返回类型统一的元组列表，避免 str 与 int 直接比较时的 TypeError。
-    """
-    name = path.stem
-    parts = re.split(r'(\d+)', name)
+    """按文件名做自然数字排序，返回类型统一的元组列表避免 str/int 比较错误。"""
+    parts = re.split(r'(\d+)', path.stem)
     return [
         (1, int(p)) if p.isdigit() else (0, p.lower())
         for p in parts
@@ -691,26 +823,43 @@ def _natural_sort_key(path: Path):
 
 def read_input_file(file_path):
     """
-    读取输入 Excel 的第一个工作表。
-    返回 (headers, rows)：
-      headers: 全部列标题（至少 4 列，前 4 列空缺时用默认标题，第 5 列起保留原标题）
-      rows: [(excel行号, 第一列文本, 第5列起的原始值列表), ...]，只包含第一列非空的数据行
-            （空行跳过而不是截断，后面的数据照常处理）
-    读取失败（损坏、.xls 但未装 xlrd 等）抛异常，由调用方记录，绝不误标完成。
+    读取输入 Excel 的第一个工作表（多表时告警）。
+    返回 (headers, rows)，rows 只包含第一列非空的数据行（空行跳过不截断）。
+    - 第一行第一列就是磁力链接时视为无标题行，数据不丢
+    - 公式单元格无缓存值时，从公式文本中提取磁力链接
+    读取失败抛异常，由调用方记录，绝不误标完成。
     """
     suffix = file_path.suffix.lower()
     raw_rows = []
+    formula_first_col = {}
     if suffix in ('.xlsx', '.xlsm'):
         wb = load_workbook(file_path, read_only=True, data_only=True)
         try:
+            if len(wb.worksheets) > 1:
+                print(f"  ⚠️ {file_path.name} 有 {len(wb.worksheets)} 个工作表，只处理第一个"
+                      f"（{wb.worksheets[0].title}）")
             ws = wb.worksheets[0]
             raw_rows = [tuple(row) for row in ws.iter_rows(values_only=True)]
         finally:
             wb.close()
+        # 第二遍读公式文本，补救无缓存值的公式单元格
+        try:
+            wb2 = load_workbook(file_path, read_only=True, data_only=False)
+            try:
+                ws2 = wb2.worksheets[0]
+                for idx, row in enumerate(ws2.iter_rows(values_only=True), start=1):
+                    if row and isinstance(row[0], str) and row[0].startswith('='):
+                        formula_first_col[idx] = row[0]
+            finally:
+                wb2.close()
+        except Exception:
+            formula_first_col = {}
     elif suffix == '.xls':
         if xlrd is None:
             raise RuntimeError("未安装 xlrd，无法读取 .xls 文件（pip install xlrd）")
         book = xlrd.open_workbook(str(file_path))
+        if book.nsheets > 1:
+            print(f"  ⚠️ {file_path.name} 有 {book.nsheets} 个工作表，只处理第一个")
         sheet = book.sheet_by_index(0)
         raw_rows = [tuple(sheet.row_values(i)) for i in range(sheet.nrows)]
     else:
@@ -719,7 +868,20 @@ def read_input_file(file_path):
     if not raw_rows:
         return list(DEFAULT_HEADERS), []
 
-    header_row = raw_rows[0]
+    # 无标题行检测：第一行第一列就是磁力链接
+    first_cell = raw_rows[0][0] if raw_rows[0] else None
+    has_header = not (isinstance(first_cell, str) and MAGNET_RE.search(first_cell))
+
+    if has_header:
+        header_row = raw_rows[0]
+        data_start = 2
+        data_rows = raw_rows[1:]
+    else:
+        header_row = [None] * len(raw_rows[0])
+        data_start = 1
+        data_rows = raw_rows
+        print(f"  ⚠️ {file_path.name} 第一行就是磁力链接，按无标题行处理")
+
     headers = []
     for i, value in enumerate(header_row):
         text = str(value).strip() if value not in (None, '') else ''
@@ -730,27 +892,42 @@ def read_input_file(file_path):
         headers.append(DEFAULT_HEADERS[len(headers)])
 
     rows = []
-    for index, row in enumerate(raw_rows[1:], start=2):
-        if not row or row[0] in (None, ''):
-            continue
-        cell_text = str(row[0]).strip()
+    for offset, row in enumerate(data_rows):
+        index = data_start + offset
+        cell = row[0] if row else None
+        if cell in (None, ''):
+            formula = formula_first_col.get(index, '')
+            link = extract_magnet(formula)
+            if link:
+                cell = link
+            else:
+                continue
+        cell_text = str(cell).strip()
         if not cell_text:
             continue
         extra = list(row[4:]) if len(row) > 4 else []
-        # 补齐到标题的额外列数，避免输出列错位
-        extra += [None] * (len(headers) - 4 - len(extra))
+        extra += [None] * max(0, len(headers) - 4 - len(extra))
         rows.append((index, cell_text, extra))
 
+    if not rows:
+        # 第一列没有数据时提示磁力链接可能在其它列
+        for row in data_rows:
+            for value in row[1:]:
+                if isinstance(value, str) and MAGNET_RE.search(value):
+                    print(f"  ⚠️ {file_path.name} 第一列无磁力链接，但其它列有，"
+                          f"请把磁力链接移到第一列")
+                    return headers, rows
     return headers, rows
 
 
-def _delete_old_batches(output_dir, base_name):
-    """删除某输入文件之前生成的全部批次文件（内容变更重置时，避免残留过期批次）。"""
-    pattern = re.compile(r'^\d+_' + re.escape(base_name) + r'\.xlsx$')
+def _delete_old_batches(output_dir, base_name, from_batch=None):
+    """删除某输入文件的批次文件；from_batch 给定时只删该批次及之后的。"""
+    pattern = re.compile(r'^(\d+)_' + re.escape(base_name) + r'\.xlsx$')
     removed = 0
     if output_dir.exists():
         for path in output_dir.iterdir():
-            if path.is_file() and pattern.match(path.name):
+            match = pattern.match(path.name) if path.is_file() else None
+            if match and (from_batch is None or int(match.group(1)) >= from_batch):
                 try:
                     path.unlink()
                     removed += 1
@@ -763,13 +940,29 @@ def _delete_old_batches(output_dir, base_name):
 
 def get_unprocessed_files(input_dir, output_dir, progress_manager):
     """
-    返回 [(file_path, base_name), ...]，按文件名自然数字序排序。
-    - 已完成且内容未变：跳过
-    - 已完成/处理中但内容变了：重置进度并删除旧批次，重新处理
-    - 之前读取失败且内容未变：跳过（文件修好/替换后 hash 变化会自动重试）
-    - 同名不同扩展名（如 File.xlsx 与 File.xlsm）：输出批次名加扩展名后缀防覆盖
+    返回 [(file_path, base_name), ...]，按文件名自然数字序。
+    - 已完成且内容未变跳过；内容变了重置并删旧批次重跑
+    - 读取失败且内容未变跳过，变更后自动重试
+    - Input 中已删除的文件：清理其进度条目和输出批次（Input 为空时不清理，防误判）
+    - 输出命名 base_name 存入进度保持连续，同名不同扩展名加后缀防覆盖
     """
     all_files = sorted(get_excel_files(input_dir), key=_natural_sort_key)
+
+    # 清理已删除输入文件的残留
+    if all_files:
+        current_keys = {str(f) for f in all_files}
+        current_stems = {f.stem for f in all_files}
+        stale_keys = [k for k in list(progress_manager.state)
+                      if not k.startswith('_') and k not in current_keys]
+        for key in stale_keys:
+            stale_state = progress_manager.state.get(key) or {}
+            base = stale_state.get('base_name') or Path(key).stem
+            if Path(key).stem not in current_stems:
+                print(f"  🧹 输入文件已删除，清理残留输出: {key}")
+                _delete_old_batches(output_dir, base)
+            del progress_manager.state[key]
+        if stale_keys:
+            progress_manager.save_state()
 
     stem_counts = {}
     for f in all_files:
@@ -777,10 +970,21 @@ def get_unprocessed_files(input_dir, output_dir, progress_manager):
 
     unprocessed = []
     dirty = False
+    used_bases = set()
     for file_path in all_files:
-        base_name = file_path.stem
-        if stem_counts[base_name] > 1:
-            base_name = f"{base_name}_{file_path.suffix.lower().lstrip('.')}"
+        computed_base = file_path.stem
+        if stem_counts[computed_base] > 1:
+            computed_base = f"{computed_base}_{file_path.suffix.lower().lstrip('.')}"
+        stored_base = progress_manager.peek_file_state(file_path).get('base_name') or ''
+        # 优先沿用已存命名（同名文件增减时不换名），除非与其它文件冲突
+        if stored_base and stored_base not in used_bases:
+            base_name = stored_base
+        else:
+            base_name = computed_base
+        used_bases.add(base_name)
+        if stored_base != base_name:
+            progress_manager.get_file_state(file_path)['base_name'] = base_name
+            dirty = True
 
         file_hash = get_file_hash(file_path)
         state = progress_manager.peek_file_state(file_path)
@@ -794,12 +998,12 @@ def get_unprocessed_files(input_dir, output_dir, progress_manager):
             print(f"  文件 {file_path.name} 已变更，重置进度并删除旧批次")
             _delete_old_batches(output_dir, base_name)
             progress_manager.reset_file_state(file_path, file_hash)
+            progress_manager.get_file_state(file_path)['base_name'] = base_name
             dirty = True
             unprocessed.append((file_path, base_name))
             continue
 
         if not stored_hash:
-            # 新文件，或旧版进度没有 hash：记录当前 hash，不重置已有进度
             progress_manager.get_file_state(file_path)['file_hash'] = file_hash
             dirty = True
 
@@ -820,30 +1024,71 @@ def get_unprocessed_files(input_dir, output_dir, progress_manager):
     return unprocessed
 
 
+def prepare_retry_failed(input_dir, output_dir, progress_manager):
+    """
+    --retry-failed / RETRY_FAILED=1 时调用：把有 failed_rows 的文件
+    回退到最早失败批次的起点，删除该批次及之后的输出，正常流程重做。
+    """
+    changed = False
+    for key, state in list(progress_manager.state.items()):
+        if key.startswith('_') or not isinstance(state, dict):
+            continue
+        if not state.get('failed_rows'):
+            continue
+        file_path = Path(key)
+        base_name = state.get('base_name') or file_path.stem
+        failed_batches = state.get('failed_batches') or []
+        batch_size = state.get('batch_size') or BATCH_SIZE
+        if failed_batches:
+            first_failed = min(failed_batches)
+            state['processed_rows'] = (first_failed - 1) * batch_size
+            state['batches_created'] = [b for b in state.get('batches_created', [])
+                                        if b < first_failed]
+            _delete_old_batches(output_dir, base_name, from_batch=first_failed)
+            print(f"  🔁 {file_path.name} 回退到批次 {first_failed} 重做失败行")
+        else:
+            state['processed_rows'] = 0
+            state['batches_created'] = []
+            _delete_old_batches(output_dir, base_name)
+            print(f"  🔁 {file_path.name} 无失败批次记录，整文件重做")
+        state['completed'] = False
+        state['failed_rows'] = []
+        state['failed_batches'] = []
+        state['blocked_runs'] = 0
+        changed = True
+    if changed:
+        progress_manager.save_state()
+    return changed
+
+
 # ============================================================
 # Excel 输出
 # ============================================================
-def _write_cell(worksheet, row, col, value):
-    """写单元格：文本一律 write_string，避免以 = 开头的内容被当公式执行。"""
+def _write_cell(worksheet, row, col, value, date_format=None):
+    """写单元格：文本 write_string 防公式注入；日期写真正的日期类型。"""
     if value is None or value == '':
         return
     if isinstance(value, bool):
         worksheet.write_string(row, col, str(value))
+    elif isinstance(value, (datetime, date)):
+        worksheet.write_datetime(row, col, value, date_format)
     elif isinstance(value, (int, float)):
         worksheet.write_number(row, col, value)
     else:
-        worksheet.write_string(row, col, str(value))
+        worksheet.write_string(row, col, str(value)[:32767])
+
+
+# 截图单元格显示框：列宽 80 字符 ≈ 565px，行高 274pt ≈ 365px
+_SCREENSHOT_BOX_PX = (565, 365)
 
 
 def save_batch_to_file(batch_data, headers, batch_num, output_dir, base_name):
     """
-    将一批（最多 BATCH_SIZE=50 行）数据保存为一个独立 Excel 文件。
-    文件名格式: {batch_num:03d}_{base_name}.xlsx
-    列：磁力链接 / 名称 / 文件数 / 总大小 / 输入文件第5列起的原始列 / 截图...
-    先写临时文件再原子替换，失败不会留下损坏的批次文件被提交。
-    返回输出文件名。
+    保存一批数据为独立 Excel，文件名 {batch_num:04d}_{base_name}.xlsx。
+    列：磁力链接 / 名称 / 文件数 / 总大小 / 输入第5列起原始列 / 截图...
+    截图等比缩放到单元格框内不溢出。先写临时文件再原子替换。
     """
-    output_filename = f"{batch_num:03d}_{base_name}.xlsx"
+    output_filename = f"{batch_num:04d}_{base_name}.xlsx"
     output_path = output_dir / output_filename
     tmp_path = output_dir / f".tmp_{output_filename}"
 
@@ -860,6 +1105,7 @@ def save_batch_to_file(batch_data, headers, batch_num, output_dir, base_name):
     })
     try:
         worksheet = workbook.add_worksheet()
+        date_format = workbook.add_format({'num_format': 'yyyy-mm-dd hh:mm:ss'})
         worksheet.set_column(0, 3, 20)
         if extra_count:
             worksheet.set_column(4, 4 + extra_count - 1, 20)
@@ -874,12 +1120,12 @@ def save_batch_to_file(batch_data, headers, batch_num, output_dir, base_name):
 
         for row_idx, row_data in enumerate(batch_data):
             excel_row = row_idx + 1
-            _write_cell(worksheet, excel_row, 0, row_data['magnet'])
-            _write_cell(worksheet, excel_row, 1, row_data['name'])
-            _write_cell(worksheet, excel_row, 2, row_data['count'])
-            _write_cell(worksheet, excel_row, 3, row_data['size'])
+            _write_cell(worksheet, excel_row, 0, row_data['magnet'], date_format)
+            _write_cell(worksheet, excel_row, 1, row_data['name'], date_format)
+            _write_cell(worksheet, excel_row, 2, row_data['count'], date_format)
+            _write_cell(worksheet, excel_row, 3, row_data['size'], date_format)
             for i, value in enumerate(row_data.get('extra') or []):
-                _write_cell(worksheet, excel_row, 4 + i, value)
+                _write_cell(worksheet, excel_row, 4 + i, value, date_format)
 
             temp_files = [p for p in (row_data.get('temp_files') or [])
                           if p and os.path.exists(p)]
@@ -887,8 +1133,12 @@ def save_batch_to_file(batch_data, headers, batch_num, output_dir, base_name):
                 worksheet.set_row(excel_row, DEFAULT_ROW_HEIGHT)
                 for i, tmp_img in enumerate(temp_files):
                     try:
-                        worksheet.insert_image(excel_row, screenshot_start_col + i,
-                                               tmp_img, {'x_scale': 1, 'y_scale': 1})
+                        with PILImage.open(tmp_img) as img:
+                            scale = min(_SCREENSHOT_BOX_PX[0] / img.width,
+                                        _SCREENSHOT_BOX_PX[1] / img.height, 1.0)
+                        worksheet.insert_image(
+                            excel_row, screenshot_start_col + i, tmp_img,
+                            {'x_scale': scale, 'y_scale': scale})
                     except Exception as e:
                         print(f"    ⚠️ 截图嵌入失败（跳过该图）: {e}")
     except Exception:
@@ -918,44 +1168,170 @@ def _cleanup_temp_files(results):
                 pass
 
 
-def _run_batch(executor, batch):
+def _clone_result(template, cell_text, row_num, extra):
+    """克隆缓存/去重结果到另一行，截图临时文件复制一份独立的。"""
+    result = dict(template)
+    result['magnet'] = cell_text
+    result['row_num'] = row_num
+    result['extra'] = extra
+    copied = []
+    for path in template.get('temp_files') or []:
+        if path and os.path.exists(path):
+            fd, new_path = tempfile.mkstemp(suffix='.jpg')
+            os.close(fd)
+            shutil.copyfile(path, new_path)
+            copied.append(new_path)
+    result['temp_files'] = copied
+    return result
+
+
+class ResultCache:
+    """本次运行内的磁力结果缓存：相同链接跨行/跨批/跨文件只查一次 API。"""
+
+    def __init__(self):
+        self.entries = {}
+        self.cache_dir = Path(tempfile.mkdtemp(prefix='magnet-cache-'))
+
+    def get(self, key):
+        return self.entries.get(key) if key else None
+
+    def store(self, result):
+        key = result.get('magnet_key')
+        if not key or key in self.entries:
+            return
+        if result['status'] not in ('ok', 'error_permanent'):
+            return
+        stored = dict(result)
+        copied = []
+        for path in result.get('temp_files') or []:
+            if path and os.path.exists(path):
+                dest = self.cache_dir / f"{len(self.entries)}_{len(copied)}.jpg"
+                shutil.copyfile(path, dest)
+                copied.append(str(dest))
+        stored['temp_files'] = copied
+        self.entries[key] = stored
+
+    def close(self):
+        shutil.rmtree(self.cache_dir, ignore_errors=True)
+
+
+def _run_batch(executor, batch, deadline, cache):
     """
-    把一批行提交进程池并收集结果。
-    worker 抛异常的行合成 error_transient 结果（不丢行、不错位），走统一重试路径。
+    处理一批行：缓存命中和批内重复链接不重复查 API。
     batch: [(excel行号, 单元格文本, extra), ...]
+    返回 (results, pool_broken)。worker 异常/进程池崩溃的行合成临时失败，不丢行。
     """
+    results_by_row = {}
+    representatives = {}   # magnet_key -> (row_num, cell_text, extra)
+    duplicates = []        # (row_num, cell_text, extra, key)
+
+    for row_num, cell_text, extra in batch:
+        key = magnet_key(cell_text)
+        cached = cache.get(key) if cache else None
+        if cached is not None:
+            results_by_row[row_num] = _clone_result(cached, cell_text, row_num, extra)
+        elif key and key in representatives:
+            duplicates.append((row_num, cell_text, extra, key))
+        else:
+            # 代表行（该 key 第一次出现，或无 key 的行）走提交流程
+            representatives[key or f'__row{row_num}'] = (row_num, cell_text, extra)
+
+    # 去重：representatives 中每个 key 只提交一次（无 key 的行各自提交）
+    to_submit = list(representatives.values())
+    submitted_results = {}
+    pool_broken = False
     future_to_row = {}
-    for excel_row_num, cell_text, _extra in batch:
-        future = executor.submit(_process_row_worker, (cell_text, excel_row_num))
-        future_to_row[future] = (excel_row_num, cell_text)
-
-    results = []
-    for future in as_completed(future_to_row):
-        excel_row_num, cell_text = future_to_row[future]
+    for row_num, cell_text, _extra in to_submit:
         try:
-            results.append(future.result())
-        except Exception as e:
-            print(f"  ⚠️ 第 {excel_row_num} 行 worker 异常，将按临时失败重试: {e}")
-            results.append({
-                'magnet': cell_text, 'name': 'Error', 'count': '', 'size': '',
-                'screenshots': [], 'temp_files': [], 'row_num': excel_row_num,
+            future = executor.submit(_process_row_worker, (cell_text, row_num, deadline))
+            future_to_row[future] = (row_num, cell_text)
+        except BrokenExecutor as e:
+            pool_broken = True
+            print(f"  ⚠️ 进程池已崩溃，第 {row_num} 行按临时失败处理: {e}")
+            submitted_results[row_num] = {
+                'magnet': cell_text, 'magnet_key': magnet_key(cell_text),
+                'name': 'Error', 'count': '', 'size': '', 'screenshots': [],
+                'temp_files': [], 'row_num': row_num,
                 'status': 'error_transient', 'extra': [],
-            })
+            }
+
+    if future_to_row:
+        wait_timeout = None
+        if deadline is not None:
+            wait_timeout = max(0, deadline - time.time()) + 120
+        try:
+            for future in as_completed(future_to_row, timeout=wait_timeout):
+                row_num, cell_text = future_to_row[future]
+                try:
+                    submitted_results[row_num] = future.result()
+                except BrokenExecutor as e:
+                    pool_broken = True
+                    print(f"  ⚠️ 第 {row_num} 行 worker 进程崩溃，按临时失败重试: {e}")
+                    submitted_results[row_num] = {
+                        'magnet': cell_text, 'magnet_key': magnet_key(cell_text),
+                        'name': 'Error', 'count': '', 'size': '', 'screenshots': [],
+                        'temp_files': [], 'row_num': row_num,
+                        'status': 'error_transient', 'extra': [],
+                    }
+                except Exception as e:
+                    print(f"  ⚠️ 第 {row_num} 行 worker 异常，将按临时失败重试: {e}")
+                    submitted_results[row_num] = {
+                        'magnet': cell_text, 'magnet_key': magnet_key(cell_text),
+                        'name': 'Error', 'count': '', 'size': '', 'screenshots': [],
+                        'temp_files': [], 'row_num': row_num,
+                        'status': 'error_transient', 'extra': [],
+                    }
+        except FutureTimeoutError:
+            print("  ⚠️ 批次等待超时，未完成行按临时失败处理")
+            for future, (row_num, cell_text) in future_to_row.items():
+                if row_num not in submitted_results:
+                    future.cancel()
+                    submitted_results[row_num] = {
+                        'magnet': cell_text, 'magnet_key': magnet_key(cell_text),
+                        'name': 'Error', 'count': '', 'size': '', 'screenshots': [],
+                        'temp_files': [], 'row_num': row_num,
+                        'status': 'error_transient', 'extra': [],
+                    }
+
+    # 代表行结果入缓存，再展开到全部行
+    if cache:
+        for result in submitted_results.values():
+            cache.store(result)
+
+    rep_result_by_key = {}
+    for row_num, cell_text, extra in to_submit:
+        result = submitted_results[row_num]
+        result['extra'] = extra
+        results_by_row[row_num] = result
+        if result.get('magnet_key'):
+            rep_result_by_key[result['magnet_key']] = result
+
+    for row_num, cell_text, extra, key in duplicates:
+        template = rep_result_by_key.get(key)
+        if template is not None:
+            results_by_row[row_num] = _clone_result(template, cell_text, row_num, extra)
+
+    results = [results_by_row[row_num] for row_num, _t, _e in batch]
     results.sort(key=lambda r: r['row_num'])
-    return results
+    return results, pool_broken
 
 
 # ============================================================
-# 单文件处理（跨行多进程 + 行内多线程 + 阶段性保存）
+# 单文件处理
 # ============================================================
+_TRANSIENT_STATUSES = ('error_transient', 'screenshot_transient')
+
+
 def process_single_file(file_path, base_name, output_dir, progress_manager,
-                        deadline, file_index=None, total_files=None):
+                        deadline, cache=None, run_processed=0,
+                        file_index=None, total_files=None):
     """
     处理单个 Excel 文件。每批 BATCH_SIZE 行保存一个 Excel 并提交 Git。
-    批次是原子的：批内有临时失败（限速/超时）时先在批内重试，
-    仍失败则整批不保存、不推进进度，下次运行重做该批（连续挡住
-    MAX_BLOCKED_RUNS 次后记 Error 推进并记录 failed_rows，避免永久卡死）。
-    返回 (本次处理行数, 状态) 状态: done / partial_time / blocked / read_error
+    批次原子：临时失败（含截图临时失败）先批内重试，仍失败整批不保存、
+    进度不推进，下次运行重做；连续 MAX_BLOCKED_RUNS 次被挡才记 Error 推进。
+    截止时间贯穿 worker/限速/重试，被截止打断的批次也计入 blocked_runs，
+    不会出现每轮都被杀、计数永远不累积的死循环。
+    返回 (本次处理行数, 状态) done / partial_time / blocked / read_error
     """
     file_label = f"[{file_index}/{total_files}] " if file_index and total_files else ""
     print(f"{file_label}处理文件: {file_path.name}")
@@ -979,6 +1355,7 @@ def process_single_file(file_path, base_name, output_dir, progress_manager,
         print(f"  ⚠️ 已处理行数 {start_row} 超过总行数 {total_rows}（进度与文件不一致），重置该文件")
         _delete_old_batches(output_dir, base_name)
         progress_manager.reset_file_state(file_path, get_file_hash(file_path))
+        progress_manager.get_file_state(file_path)['base_name'] = base_name
         progress_manager.save_state()
         start_row = 0
 
@@ -997,17 +1374,19 @@ def process_single_file(file_path, base_name, output_dir, progress_manager,
     print(f"  API 限速: {API_RATE_LIMIT} 次/分钟")
 
     processed_count = 0
-    batch_num = (start_row // BATCH_SIZE) + 1
+    # 批次号按已创建批次延续，改 BATCH_SIZE 也不会覆盖已有批次
+    batches_created = progress_manager.peek_file_state(file_path).get('batches_created') or []
+    batch_num = (max(batches_created) + 1) if batches_created else 1
 
-    with ProcessPoolExecutor(max_workers=MAX_WORKERS) as executor:
+    executor = ProcessPoolExecutor(max_workers=MAX_WORKERS)
+    try:
         for batch_start in range(0, len(rows_to_process), BATCH_SIZE):
             batch = rows_to_process[batch_start:batch_start + BATCH_SIZE]
 
-            # 全局截止时间（全部文件合计）：已处理过至少一批且剩余时间
-            # 明显不够下一批时停下，给最终提交留时间；第一批总是尝试。
             remaining = deadline - time.time()
-            estimated_batch_seconds = len(batch) / API_RATE_LIMIT * 60
-            if remaining <= 0 or (processed_count > 0
+            estimated_batch_seconds = len(batch) / API_RATE_LIMIT * 60 * 1.2 + 60
+            already_processed = run_processed + processed_count
+            if remaining <= 0 or (already_processed > 0
                                   and remaining < estimated_batch_seconds):
                 print(f"  已接近运行时间上限（剩余 {max(0, remaining) / 60:.1f} 分钟），"
                       f"下次运行继续")
@@ -1016,20 +1395,30 @@ def process_single_file(file_path, base_name, output_dir, progress_manager,
             print(f"\n  ▶ 批次 {batch_num}（{len(batch)} 行，"
                   f"进度 {batch_start + 1}-{batch_start + len(batch)}/{len(rows_to_process)}）")
 
-            results = _run_batch(executor, batch)
+            results, pool_broken = _run_batch(executor, batch, deadline, cache)
 
-            # 批内重试临时失败行
             for retry_round in range(BATCH_TRANSIENT_RETRIES):
-                failed = [r for r in results if r['status'] == 'error_transient']
+                failed = [r for r in results if r['status'] in _TRANSIENT_STATUSES]
                 if not failed:
+                    break
+                if time.time() >= deadline:
+                    print("  ⏸ 已达运行截止时间，停止批内重试")
                     break
                 print(f"  🔁 {len(failed)} 行临时失败，批内重试 "
                       f"({retry_round + 1}/{BATCH_TRANSIENT_RETRIES})")
-                time.sleep(20 * (retry_round + 1))
+                if pool_broken:
+                    executor.shutdown(wait=False, cancel_futures=True)
+                    executor = ProcessPoolExecutor(max_workers=MAX_WORKERS)
+                    pool_broken = False
+                    print("  ♻️ 进程池已重建")
+                if not _sleep_until(20 * (retry_round + 1), deadline):
+                    break
                 extra_by_row = {row_num: extra for row_num, _t, extra in batch}
                 retry_batch = [(r['row_num'], r['magnet'], extra_by_row.get(r['row_num'], []))
                                for r in failed]
-                retry_results = {r['row_num']: r for r in _run_batch(executor, retry_batch)}
+                retry_results_list, pool_broken = _run_batch(
+                    executor, retry_batch, deadline, cache)
+                retry_results = {r['row_num']: r for r in retry_results_list}
                 merged = []
                 for r in results:
                     if r['row_num'] in retry_results:
@@ -1039,7 +1428,7 @@ def process_single_file(file_path, base_name, output_dir, progress_manager,
                         merged.append(r)
                 results = merged
 
-            still_failed = [r for r in results if r['status'] == 'error_transient']
+            still_failed = [r for r in results if r['status'] in _TRANSIENT_STATUSES]
             if still_failed:
                 state = progress_manager.get_file_state(file_path)
                 state['blocked_runs'] = (state.get('blocked_runs') or 0) + 1
@@ -1050,20 +1439,17 @@ def process_single_file(file_path, base_name, output_dir, progress_manager,
                           f"下次运行重试（连续第 {state['blocked_runs']}/{MAX_BLOCKED_RUNS} 次）")
                     _cleanup_temp_files(results)
                     return processed_count, 'blocked'
-                # 连续多次挡住：记 Error 推进，避免一个坏链接卡死全部文件
                 failed_row_nums = [r['row_num'] for r in still_failed]
                 state.setdefault('failed_rows', [])
+                state.setdefault('failed_batches', [])
                 for n in failed_row_nums:
                     if n not in state['failed_rows']:
                         state['failed_rows'].append(n)
+                if batch_num not in state['failed_batches']:
+                    state['failed_batches'].append(batch_num)
                 print(f"  ⚠️ 连续 {MAX_BLOCKED_RUNS} 次运行被临时失败挡住，"
-                      f"以下行记 Error 并推进（已记录 failed_rows）: {failed_row_nums}")
+                      f"以下行记 Error/缺图并推进（可用 --retry-failed 重做）: {failed_row_nums}")
                 progress_manager.save_state()
-
-            # 附加输入文件第 5 列起的原始值
-            extra_by_row = {row_num: extra for row_num, _t, extra in batch}
-            for r in results:
-                r['extra'] = extra_by_row.get(r['row_num'], [])
 
             try:
                 batch_filename = save_batch_to_file(results, headers, batch_num,
@@ -1089,6 +1475,12 @@ def process_single_file(file_path, base_name, output_dir, progress_manager,
 
             _cleanup_temp_files(results)
             batch_num += 1
+            if pool_broken:
+                executor.shutdown(wait=False, cancel_futures=True)
+                executor = ProcessPoolExecutor(max_workers=MAX_WORKERS)
+                pool_broken = False
+    finally:
+        executor.shutdown(wait=False, cancel_futures=True)
 
     total_processed = start_row + processed_count
     if total_processed >= total_rows:
@@ -1103,15 +1495,20 @@ def process_single_file(file_path, base_name, output_dir, progress_manager,
 # ============================================================
 # 主函数
 # ============================================================
-def main():
+def main(argv=None):
+    argv = list(sys.argv[1:] if argv is None else argv)
+    retry_failed = '--retry-failed' in argv or os.environ.get('RETRY_FAILED') == '1'
+
     start_time = time.time()
     deadline = start_time + MAX_RUN_TIME * 60
 
     print("=" * 60)
     print("磁力链接批量处理器 - GitHub Actions 版本")
-    print("  跨行多进程 + 行内多线程 + 全局限速 + 阶段性保存")
+    print("  跨行多进程 + 行内多线程 + 全局限速 + 阶段性保存 + 结果缓存")
     print("=" * 60)
     print(f"运行时间: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
+    if retry_failed:
+        print("模式: 重做 failed_rows 所在批次 (--retry-failed)")
     print()
 
     print("当前配置:")
@@ -1127,11 +1524,12 @@ def main():
 
     input_dir = Path("Input")
     output_dir = Path("Output")
-
     input_dir.mkdir(exist_ok=True)
     output_dir.mkdir(exist_ok=True)
 
     progress_manager = ProgressManager(input_dir, output_dir)
+    if retry_failed:
+        prepare_retry_failed(input_dir, output_dir, progress_manager)
 
     unprocessed_files = get_unprocessed_files(input_dir, output_dir, progress_manager)
 
@@ -1147,34 +1545,46 @@ def main():
     total_processed = 0
     blocked_files = []
     read_error_files = []
+    cache = ResultCache()
+    try:
+        for index, (file_path, base_name) in enumerate(unprocessed_files, 1):
+            if time.time() >= deadline:
+                print("\n⚠️ 已达到运行时间上限，将在下次运行继续")
+                break
 
-    for index, (file_path, base_name) in enumerate(unprocessed_files, 1):
-        if time.time() >= deadline:
-            print("\n⚠️ 已达到运行时间上限，将在下次运行继续")
-            break
+            try:
+                processed, status = process_single_file(
+                    file_path, base_name, output_dir, progress_manager, deadline,
+                    cache=cache, run_processed=total_processed,
+                    file_index=index, total_files=len(unprocessed_files)
+                )
+            except Exception as e:
+                # 单个文件意外崩溃不拖垮整轮运行
+                import traceback
+                traceback.print_exc()
+                print(f"❌ 处理 {file_path.name} 时意外出错，跳过该文件下次重试: {e}")
+                blocked_files.append(file_path.name)
+                continue
+            total_processed += processed
 
-        processed, status = process_single_file(
-            file_path, base_name, output_dir, progress_manager, deadline,
-            file_index=index, total_files=len(unprocessed_files)
-        )
-        total_processed += processed
-
-        if status == 'partial_time':
-            print("\n" + "=" * 60)
-            print("⚠️ 已达到运行时间上限，将在下次运行继续")
-            print(f"  本次处理: {total_processed} 行")
-            print(f"  累计处理: {progress_manager.get_total_processed()} 行")
-            print("=" * 60)
-            return
-        elif status == 'blocked':
-            # 该文件被临时失败挡住，继续处理后面的文件，下次运行重试它
-            blocked_files.append(file_path.name)
-        elif status == 'read_error':
-            read_error_files.append(file_path.name)
+            if status == 'partial_time':
+                print("\n" + "=" * 60)
+                print("⚠️ 已达到运行时间上限，将在下次运行继续")
+                print(f"  本次处理: {total_processed} 行")
+                print(f"  累计处理: {progress_manager.get_total_processed()} 行")
+                print("=" * 60)
+                return
+            elif status == 'blocked':
+                blocked_files.append(file_path.name)
+            elif status == 'read_error':
+                read_error_files.append(file_path.name)
+    finally:
+        cache.close()
 
     print("\n" + "=" * 60)
     print("🎉 本次运行结束")
     print(f"  处理行数: {total_processed}")
+    print(f"  缓存命中节省的 API 查询: 见各批次日志（缓存条目 {len(cache.entries)}）")
     print(f"  输出目录: {output_dir}")
     if blocked_files:
         print(f"  ⏸ 被临时失败挡住、下次运行重试的文件: {blocked_files}")
