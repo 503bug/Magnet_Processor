@@ -486,7 +486,7 @@ class CheckpointImageDirTests(unittest.TestCase):
 
 
 class OptimizationTests(unittest.TestCase):
-    def test_screenshot_resized_to_cell_box(self):
+    def test_screenshot_original_bytes_preserved(self):
         import io
         from PIL import Image
         buf = io.BytesIO()
@@ -501,9 +501,10 @@ class OptimizationTests(unittest.TestCase):
             path, transient = mp.download_and_convert_to_jpeg(
                 'https://93.184.216.34/big.jpg')
         self.assertIsNotNone(path)
+        # 原图不缩放、不重压缩：字节与下载内容完全一致
+        self.assertEqual(Path(path).read_bytes(), data)
         with Image.open(path) as img:
-            self.assertLessEqual(img.width, 565)
-            self.assertLessEqual(img.height, 365)
+            self.assertEqual(img.size, (2000, 1000))
         os.unlink(path)
 
     def test_persistent_cache_across_instances(self):

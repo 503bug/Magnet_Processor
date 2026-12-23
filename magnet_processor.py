@@ -60,8 +60,8 @@ API_MAX_RETRIES = 3             # API 单轮内重试次数（少重试省配额
 TIMEOUT = 20                    # 请求读超时（秒）
 DEFAULT_COL_WIDTH = 80          # 截图列宽（字符数）
 DEFAULT_ROW_HEIGHT = 274        # 截图行高（磅）
-JPEG_QUALITY = 80               # JPEG 压缩质量
-SCREENSHOT_MAX_PX = (565, 365)  # 截图入库前等比缩到单元格框内，控制 Excel/仓库体积
+JPEG_QUALITY = 95               # 仅在必须转码（Excel 不支持的格式）时使用
+SCREENSHOT_MAX_PX = (565, 365)  # 截图在 Excel 中的显示框（只缩放显示，不改图片本身）
 MAX_RUN_TIME = _env_int('MAX_RUN_TIME', 320, 1, 24 * 60)  # 单次最大运行时间（分钟，全部文件合计）
 
 # ========== 并行 & 限速配置 ==========
@@ -436,10 +436,12 @@ def _is_safe_image_url(url):
 def download_and_convert_to_jpeg(url, quality=JPEG_QUALITY, max_retries=MAX_RETRIES,
                                  timeout=TIMEOUT, deadline=None):
     """
-    下载图片并转换为 JPEG。返回 (临时文件路径或 None, 是否临时失败)。
+    下载截图，尽量不做修改。返回 (临时文件路径或 None, 是否临时失败)。
     - URL 安全校验 + 手动跟随重定向并逐跳校验
     - 流式下载到临时文件（不占内存），限大小与总时长
-    - P/LA/RGBA/CMYK 统一转 RGB，EXIF 方向校正
+    - Excel 支持的格式（JPEG/PNG/GIF/BMP）原样保留字节：不缩放、不重压缩、
+      不转码（显示大小由 Excel 插入时等比缩放控制）
+    - 仅 Excel 不支持的格式（如 WebP）才转 JPEG（不缩放，quality=95）
     - 内容非法是确定性失败，不重试；429/5xx/超时是临时失败
     """
     safe = _is_safe_image_url(url)
@@ -535,8 +537,26 @@ def download_and_convert_to_jpeg(url, quality=JPEG_QUALITY, max_retries=MAX_RETR
                     if opened.width * opened.height > MAX_IMAGE_PIXELS:
                         print(f"    ❌ 图片像素过大 ({opened.width}x{opened.height})，跳过")
                         return None, False
+                    opened.verify()
+                    img_format = opened.format
+            except (UnidentifiedImageError, PILImage.DecompressionBombError) as e:
+                print(f"    ❌ 图片内容非法（不可重试）: {e}")
+                return None, False
+
+            ext_by_format = {'JPEG': '.jpg', 'PNG': '.png',
+                             'GIF': '.gif', 'BMP': '.bmp'}
+            if img_format in ext_by_format:
+                # 原样保留：只改扩展名，不动图片字节
+                fd, tmp_path = tempfile.mkstemp(suffix=ext_by_format[img_format])
+                os.close(fd)
+                shutil.move(download_path, tmp_path)
+                download_path = None
+                return tmp_path, False
+
+            # Excel 不支持的格式才转码（不缩放）
+            try:
+                with PILImage.open(download_path) as opened:
                     opened.load()
-                    # exif_transpose 返回新图；先关原图再删文件，Windows 下才不会占用
                     img = ImageOps.exif_transpose(opened)
                     if img is opened:
                         img = opened.copy()
@@ -559,12 +579,10 @@ def download_and_convert_to_jpeg(url, quality=JPEG_QUALITY, max_retries=MAX_RETR
             elif img.mode != 'RGB':
                 img = img.convert('RGB')
 
-            # 入库前缩到单元格框大小：2000 行文件若嵌原图会超 GitHub 100MB 上限
-            img.thumbnail(SCREENSHOT_MAX_PX, PILImage.LANCZOS)
             fd, tmp_path = tempfile.mkstemp(suffix='.jpg')
             os.close(fd)
             try:
-                img.save(tmp_path, format='JPEG', quality=quality, optimize=True)
+                img.save(tmp_path, format='JPEG', quality=quality)
                 img.close()
             except Exception:
                 try:
@@ -1320,7 +1338,7 @@ def _clone_result(template, cell_text, row_num, extra):
     copied = []
     for path in template.get('temp_files') or []:
         if path and os.path.exists(path):
-            fd, new_path = tempfile.mkstemp(suffix='.jpg')
+            fd, new_path = tempfile.mkstemp(suffix=Path(path).suffix or '.jpg')
             os.close(fd)
             shutil.copyfile(path, new_path)
             copied.append(new_path)
@@ -1640,7 +1658,7 @@ def _result_to_checkpoint_row(result, ck_dir, chunk_start):
     for i, path in enumerate(result.get('temp_files') or []):
         if path and os.path.exists(path):
             ck_dir.mkdir(parents=True, exist_ok=True)
-            dest_name = f"img_{chunk_start}_{result['row_num']}_{i}.jpg"
+            dest_name = f"img_{chunk_start}_{result['row_num']}_{i}{Path(path).suffix or '.jpg'}"
             shutil.copyfile(path, ck_dir / dest_name)
             images.append(dest_name)
     return {
@@ -1890,7 +1908,7 @@ def process_single_file(file_path, base_name, output_dir, progress_manager,
                     images = []
                     ck_dir.mkdir(parents=True, exist_ok=True)
                     for i, path in enumerate(temp_files):
-                        dest_name = f"img_{start}_{row['row_num']}_{i}.jpg"
+                        dest_name = f"img_{start}_{row['row_num']}_{i}{Path(path).suffix or '.jpg'}"
                         shutil.copyfile(path, ck_dir / dest_name)
                         images.append(dest_name)
                     _cleanup_temp_files([{'temp_files': temp_files}])
