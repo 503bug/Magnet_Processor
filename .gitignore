@@ -39,14 +39,14 @@ env/
 .DS_Store
 
 # ===== 项目特定配置 =====
+# 注意：目录取反必须写成 目录/* 再取反，写 目录/ 会整体排除、取反不生效。
 
-# Input 目录（存放源文件，不提交）
-Input/
+# Input 目录（存放源文件，不提交；已跟踪的文件不受影响）
+Input/*
 !Input/.gitkeep
 
-# Output 目录 - 允许提交所有文件
-# 注意：不要忽略 Output 目录
-Output/
+# Output 目录 - 允许提交批次文件和进度文件
+Output/*
 !Output/.gitkeep
 !Output/*.xlsx
 !Output/*.xls
