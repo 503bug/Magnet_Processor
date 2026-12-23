@@ -1560,6 +1560,7 @@ def _result_to_checkpoint_row(result, ck_dir, chunk_start):
     images = []
     for i, path in enumerate(result.get('temp_files') or []):
         if path and os.path.exists(path):
+            ck_dir.mkdir(parents=True, exist_ok=True)
             dest_name = f"img_{chunk_start}_{result['row_num']}_{i}.jpg"
             shutil.copyfile(path, ck_dir / dest_name)
             images.append(dest_name)
@@ -1808,6 +1809,7 @@ def process_single_file(file_path, base_name, output_dir, progress_manager,
                     for img in row.get('images', []):
                         (ck_dir / img).unlink(missing_ok=True)
                     images = []
+                    ck_dir.mkdir(parents=True, exist_ok=True)
                     for i, path in enumerate(temp_files):
                         dest_name = f"img_{start}_{row['row_num']}_{i}.jpg"
                         shutil.copyfile(path, ck_dir / dest_name)

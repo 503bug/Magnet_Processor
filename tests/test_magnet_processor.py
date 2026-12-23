@@ -467,3 +467,19 @@ class Round3FixTests(unittest.TestCase):
                         'status': 'ok', 'extra': []}]
             name = mp.save_batch_to_file(results, ['磁力链接', 'x' * 40000], 1, Path(tmp), 'A')
             self.assertTrue((Path(tmp) / name).exists())
+
+
+class CheckpointImageDirTests(unittest.TestCase):
+    def test_checkpoint_row_creates_missing_dir(self):
+        # 回归：检查点目录尚不存在时复制截图不能抛 FileNotFoundError
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / 'shot.jpg'
+            src.write_bytes(b'\xff\xd8fake')
+            ck_dir = Path(tmp) / 'Output' / '.checkpoint' / 'File_001'
+            result = {'magnet': 'magnet:?xt=urn:btih:' + 'a' * 40, 'name': 'M',
+                      'count': 1, 'size': '1 GB', 'screenshots': [],
+                      'temp_files': [str(src)], 'row_num': 9,
+                      'status': 'ok', 'extra': []}
+            row = mp._result_to_checkpoint_row(result, ck_dir, 0)
+            self.assertEqual(row['images'], ['img_0_9_0.jpg'])
+            self.assertTrue((ck_dir / 'img_0_9_0.jpg').exists())
