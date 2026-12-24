@@ -1,12 +1,13 @@
 {
   "Input/File_001.xlsx": {
-    "processed_rows": 2000,
+    "processed_rows": 4000,
     "total_rows": 5000,
     "file_hash": "ce92e3af36c1cf23ac6f88acdb08e9a4",
     "completed": false,
-    "last_modified": "2026-12-24T19:36:25.926500",
+    "last_modified": "2026-12-24T19:36:28.099642",
     "batches_created": [
-      1
+      1,
+      2
     ],
     "next_index": 4000,
     "failed_rows": [],
@@ -827,5 +828,5 @@
     "read_error_hash": "",
     "base_name": "File_059"
   },
-  "_updated_at": "2026-12-24T19:36:25.926511"
+  "_updated_at": "2026-12-24T19:36:28.099656"
 }
