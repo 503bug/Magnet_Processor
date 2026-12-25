@@ -67,10 +67,10 @@ MAX_RUN_TIME = _env_int('MAX_RUN_TIME', 320, 1, 24 * 60)  # 单次最大运行�
 # ========== 并行 & 限速配置 ==========
 MAX_WORKERS = _env_int('MAX_WORKERS', 4, 1, 16)                 # 跨行进程数
 SCREENSHOT_THREADS = _env_int('SCREENSHOT_THREADS', 4, 1, 32)   # 行内截图并行线程数
-API_RATE_LIMIT = _env_int('API_RATE_LIMIT', 10, 1, 600)          # 每分钟最大 API 请求数
+API_RATE_LIMIT = _env_int('API_RATE_LIMIT', 15, 1, 600)          # 每分钟最大 API 请求数
 # whatslink 官网只说匿名免费调用按 IP/域名有配额、未公布具体数字，并要求勿滥用；
-# 10 次/分钟是自限速：whatslink 已将 renee.dpdns.org 额度由 20 提至 60 次/分钟，
-# 但额度归属方式（Referer/域名/IP）未确认，批量程序先按 10 次/分钟保守运行。
+# 15 次/分钟是自限速：whatslink 已将 renee.dpdns.org 额度由 20 提至 60 次/分钟，
+# 但额度归属方式（Referer/域名/IP）未确认，批量程序先按 15 次/分钟保守运行。
 API_RATE_WINDOW = 60                                            # 限速时间窗口（秒）
 
 # ========== 退避策略 ==========
