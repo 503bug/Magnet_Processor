@@ -117,7 +117,7 @@ jobs:
         MAX_RUN_TIME: 320            # 程序内部上限（分钟，全部文件合计）
         MAX_WORKERS: 4               # 跨行并行进程数（GitHub Actions 4 核）
         SCREENSHOT_THREADS: 4        # 行内截图并行线程数
-        API_RATE_LIMIT: 4            # 自限速（whatslink 配额未公布，保守取值，勿调高硬冲）
+        API_RATE_LIMIT: 15           # 自限速（网站额度已提至60/分钟但归属未确认，保守取15）
         RETRY_FAILED: ${{ inputs.retry_failed == true && '1' || '0' }}
 
     - name: 最终提交所有文件
