@@ -115,9 +115,9 @@ jobs:
         }
       env:
         MAX_RUN_TIME: 320            # 程序内部上限（分钟，全部文件合计）
-        MAX_WORKERS: 4               # 跨行并行进程数（GitHub Actions 4 核）
-        SCREENSHOT_THREADS: 4        # 行内截图并行线程数
-        API_RATE_LIMIT: 15           # 自限速（网站额度已提至60/分钟但归属未确认，保守取15）
+        MAX_WORKERS: 16              # 跨行并行进程数（50 次/分钟需足够并行下载截图）
+        SCREENSHOT_THREADS: 2        # 行内截图并行线程数
+        API_RATE_LIMIT: 50           # 自限速（网站额度60/分钟，带Referer直连，留缓冲）
         RETRY_FAILED: ${{ inputs.retry_failed == true && '1' || '0' }}
 
     - name: 最终提交所有文件
