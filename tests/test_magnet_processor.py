@@ -547,3 +547,37 @@ class CacheClearTests(unittest.TestCase):
             self.assertEqual(c.entries, {})
             self.assertEqual(json.loads(cache_file.read_text()), {})
             c.close()
+
+
+class RefererFallbackTests(unittest.TestCase):
+    def test_api_request_carries_referer(self):
+        captured = {}
+        resp = mock.Mock(status_code=200)
+        resp.json = lambda: {'name': 'M', 'count': 1, 'size': 1024,
+                             'screenshots': []}
+        def fake_get(url, params=None, headers=None, timeout=None):
+            captured['headers'] = headers
+            return resp
+        with mock.patch.object(mp.requests, 'get', side_effect=fake_get), \
+                mock.patch.object(mp, 'get_rate_limiter',
+                                  return_value=mock.Mock(acquire=lambda d=None: True)):
+            info, transient = mp.get_magnet_info('magnet:?xt=urn:btih:' + 'c' * 40)
+        self.assertIsNotNone(info)
+        self.assertEqual(captured['headers'].get('Referer'),
+                         'https://renee.dpdns.org/')
+
+    def test_429_triggers_fallback_to_20(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp) / 'rate.json'
+            limiter = mp.GlobalRateLimiter(rate=50, window=60, state_file=state)
+            resp = mock.Mock(status_code=429, headers={}, text='slow down')
+            with mock.patch.object(mp.requests, 'get', return_value=resp), \
+                    mock.patch.object(mp, 'get_rate_limiter', return_value=limiter), \
+                    mock.patch.object(mp, 'API_MAX_RETRIES', 1):
+                info, transient = mp.get_magnet_info('magnet:?xt=urn:btih:' + 'd' * 40)
+            self.assertIsNone(info)
+            self.assertTrue(transient)
+            data = json.loads(state.read_text())
+            self.assertEqual(data['rate_override'], 20)
+            # 回调只触发一次
+            self.assertFalse(limiter.set_fallback(20))

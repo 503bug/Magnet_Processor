@@ -65,12 +65,15 @@ SCREENSHOT_MAX_PX = (565, 365)  # 截图在 Excel 中的显示框（只缩放显
 MAX_RUN_TIME = _env_int('MAX_RUN_TIME', 320, 1, 24 * 60)  # 单次最大运行时间（分钟，全部文件合计）
 
 # ========== 并行 & 限速配置 ==========
-MAX_WORKERS = _env_int('MAX_WORKERS', 4, 1, 16)                 # 跨行进程数
-SCREENSHOT_THREADS = _env_int('SCREENSHOT_THREADS', 4, 1, 32)   # 行内截图并行线程数
-API_RATE_LIMIT = _env_int('API_RATE_LIMIT', 15, 1, 600)          # 每分钟最大 API 请求数
+MAX_WORKERS = _env_int('MAX_WORKERS', 16, 1, 32)                # 跨行进程数（50 次/分钟需足够并行下载截图）
+SCREENSHOT_THREADS = _env_int('SCREENSHOT_THREADS', 2, 1, 32)   # 行内截图并行线程数
+API_RATE_LIMIT = _env_int('API_RATE_LIMIT', 50, 1, 600)          # 每分钟最大 API 请求数
+API_RATE_FALLBACK = _env_int('API_RATE_FALLBACK', 20, 1, 600)    # 报错（429/403）后回调到的限速
+WHATSLINK_REFERER = os.environ.get('WHATSLINK_REFERER', 'https://renee.dpdns.org/')
 # whatslink 官网只说匿名免费调用按 IP/域名有配额、未公布具体数字，并要求勿滥用；
-# 15 次/分钟是自限速：whatslink 已将 renee.dpdns.org 额度由 20 提至 60 次/分钟，
-# 但额度归属方式（Referer/域名/IP）未确认，批量程序先按 15 次/分钟保守运行。
+# 50 次/分钟自限速：whatslink 已将 renee.dpdns.org 额度由 20 提至 60 次/分钟，
+# 程序直连并带 Referer 标识网站，留 10 次/分钟缓冲；若返回 429/403 报错，
+# 本轮自动回调到 API_RATE_FALLBACK（20 次/分钟），下一轮再从 50 试起。
 API_RATE_WINDOW = 60                                            # 限速时间窗口（秒）
 
 # ========== 退避策略 ==========
@@ -157,6 +160,36 @@ class GlobalRateLimiter:
         finally:
             handle.close()
 
+    def set_fallback(self, rate):
+        """报错后把本轮限速回调到 rate（跨进程共享，经状态文件生效）。
+        已回调过则不重复打印。返回是否首次回调。"""
+        try:
+            with self._thread_lock:
+                lock_handle = self._lock()
+                try:
+                    data = {}
+                    if self.state_file.exists():
+                        try:
+                            with open(self.state_file, 'r') as f:
+                                data = json.load(f)
+                        except (json.JSONDecodeError, IOError, ValueError):
+                            data = {}
+                    if data.get('rate_override') is not None \
+                            and int(data['rate_override']) <= rate:
+                        return False
+                    data['rate_override'] = rate
+                    tmp_path = self.state_file.with_name(
+                        f"{self.state_file.stem}.{os.getpid()}.tmp")
+                    with open(tmp_path, 'w') as f:
+                        json.dump(data, f)
+                    os.replace(tmp_path, self.state_file)
+                    return True
+                finally:
+                    self._unlock(lock_handle)
+        except Exception as e:
+            print(f"  ⚠️ 限速回调写入失败: {e}")
+            return False
+
     def acquire(self, deadline=None):
         """阻塞直到获取令牌返回 True；等待会超过 deadline 时返回 False。"""
         errors = 0
@@ -170,6 +203,7 @@ class GlobalRateLimiter:
                     try:
                         now = time.time()
                         timestamps = []
+                        override = None
                         if self.state_file.exists():
                             try:
                                 with open(self.state_file, 'r') as f:
@@ -179,15 +213,20 @@ class GlobalRateLimiter:
                                     if isinstance(t, (int, float))
                                     and 0 <= now - t < self.window
                                 )
+                                if isinstance(data.get('rate_override'), (int, float)):
+                                    override = int(data['rate_override'])
                             except (json.JSONDecodeError, IOError, ValueError, AttributeError):
                                 timestamps = []
+                        effective_rate = self.rate if override is None \
+                            else max(1, min(self.rate, override))
 
-                        if len(timestamps) < self.rate:
+                        if len(timestamps) < effective_rate:
                             timestamps.append(now)
                             tmp_path = self.state_file.with_name(
                                 f"{self.state_file.stem}.{os.getpid()}.tmp")
                             with open(tmp_path, 'w') as f:
-                                json.dump({'timestamps': timestamps}, f)
+                                json.dump({'timestamps': timestamps,
+                                           'rate_override': override}, f)
                             os.replace(tmp_path, self.state_file)
                             return True
                         sleep_time = self.window - (now - timestamps[0]) + 0.05
@@ -270,7 +309,9 @@ def get_magnet_info(magnet_link, deadline=None):
     params = {"url": magnet_link}
     headers = {
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                      "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36"
+                      "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36",
+        # 标识额度所属网站（renee.dpdns.org 已获 60 次/分钟额度）
+        "Referer": WHATSLINK_REFERER,
     }
 
     last_error = None
@@ -291,6 +332,9 @@ def get_magnet_info(magnet_link, deadline=None):
 
             if resp.status_code == 429:
                 last_error = "HTTP 429"
+                if get_rate_limiter().set_fallback(API_RATE_FALLBACK):
+                    print(f"    ⏬ API 429 报错，限速回调 {API_RATE_LIMIT} -> "
+                          f"{API_RATE_FALLBACK} 次/分钟（本轮剩余时间生效）")
                 if not last_attempt:
                     wait = min(API_BACKOFF_429_BASE * (2 ** attempt), API_BACKOFF_429_MAX)
                     retry_after = resp.headers.get('Retry-After')
@@ -316,6 +360,10 @@ def get_magnet_info(magnet_link, deadline=None):
                 return None, False
             if resp.status_code >= 400:
                 # 401/403 等可能是配额/临时封禁，按临时失败下一轮重试
+                if resp.status_code == 403 and \
+                        get_rate_limiter().set_fallback(API_RATE_FALLBACK):
+                    print(f"    ⏬ API 403 报错，限速回调 {API_RATE_LIMIT} -> "
+                          f"{API_RATE_FALLBACK} 次/分钟（本轮剩余时间生效）")
                 print(f"    ⏸ API HTTP {resp.status_code}（临时失败）: {resp.text[:150]}")
                 return None, True
 
