@@ -163,8 +163,8 @@
     "processed_rows": 5000,
     "total_rows": 5000,
     "file_hash": "0c6c5d0a3b5b9a8259b5d794a870ea22",
-    "completed": false,
-    "last_modified": "2026-12-26T11:32:09.063125",
+    "completed": true,
+    "last_modified": "2026-12-26T11:32:10.986888",
     "batches_created": [
       1,
       2,
@@ -179,12 +179,12 @@
   },
   "Input/File_011.xlsx": {
     "processed_rows": 0,
-    "total_rows": 0,
+    "total_rows": 5000,
     "file_hash": "a962345682226ffaaafa31d0163a2e46",
     "completed": false,
-    "last_modified": "",
+    "last_modified": "2026-12-26T11:34:09.480069",
     "batches_created": [],
-    "next_index": 0,
+    "next_index": 100,
     "failed_rows": [],
     "failed_batches": [],
     "failed_batch_starts": {},
@@ -863,5 +863,5 @@
     "read_error_hash": "",
     "base_name": "File_059"
   },
-  "_updated_at": "2026-12-26T11:32:09.063138"
+  "_updated_at": "2026-12-26T11:34:09.480088"
 }
