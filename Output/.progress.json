@@ -142,14 +142,15 @@
     "base_name": "File_008"
   },
   "Input/File_009.xlsx": {
-    "processed_rows": 4000,
+    "processed_rows": 5000,
     "total_rows": 5000,
     "file_hash": "8582a9663bea4ba10a10fcdb2314d3eb",
     "completed": false,
-    "last_modified": "2026-12-26T09:51:57.143218",
+    "last_modified": "2026-12-26T09:51:58.757598",
     "batches_created": [
       1,
-      2
+      2,
+      3
     ],
     "next_index": 5000,
     "failed_rows": [],
@@ -858,5 +859,5 @@
     "read_error_hash": "",
     "base_name": "File_059"
   },
-  "_updated_at": "2026-12-26T09:51:57.143230"
+  "_updated_at": "2026-12-26T09:51:58.757610"
 }
