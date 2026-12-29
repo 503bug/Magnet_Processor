@@ -623,3 +623,45 @@ class DeadlockRegressionTests(unittest.TestCase):
         self.assertEqual(processed, 4)
         self.assertTrue((out / '0001_A.xlsx').exists())
         self.assertTrue((out / '0002_A.xlsx').exists())
+
+
+class AdaptiveSplitTests(unittest.TestCase):
+    def test_oversized_segment_splits(self):
+        tmp = Path(tempfile.mkdtemp(prefix='magnet-split-'))
+        inp, out = tmp / 'Input', tmp / 'Output'
+        inp.mkdir(); out.mkdir()
+        wb = Workbook(); ws = wb.active; ws.append(['链接'])
+        magnets = ['magnet:?xt=urn:btih:' + c * 40 for c in 'abcd']
+        for m in magnets:
+            ws.append([m])
+        f = inp / 'A.xlsx'; wb.save(f)
+        pm = mp.ProgressManager(inp, out)
+        state = pm.get_file_state(f)
+        state.update({'processed_rows': 0, 'next_index': 4, 'total_rows': 4,
+                      'base_name': 'A'})
+        pm.save_state()
+        ck_dir = mp._checkpoint_dir(out, 'A')
+        for start in (0, 2):
+            rows = [{'row_num': start + i + 2, 'magnet': magnets[start + i],
+                     'name': 'M', 'count': 1, 'size': '1 GB', 'screenshots': [],
+                     'images': [], 'state': 'resolved', 'pending_kind': '',
+                     'attempts': 1, 'extra': []} for i in range(2)]
+            mp._save_checkpoint(ck_dir, start, rows)
+        orig = (mp.ProcessPoolExecutor, mp.CHUNK_SIZE, mp.FILE_ROWS,
+                mp.MAX_OUTPUT_MB, mp._process_row_worker)
+        mp.ProcessPoolExecutor = ThreadPoolExecutor
+        mp.CHUNK_SIZE = 2; mp.FILE_ROWS = 4; mp.MAX_OUTPUT_MB = 0
+        mp._process_row_worker = lambda args: (_ for _ in ()).throw(
+            AssertionError('不应调用 worker/API'))
+        try:
+            processed, status = mp.process_single_file(
+                f, 'A', out, pm, time.time() + 3600, cache=mp.ResultCache())
+        finally:
+            (mp.ProcessPoolExecutor, mp.CHUNK_SIZE, mp.FILE_ROWS,
+             mp.MAX_OUTPUT_MB, mp._process_row_worker) = orig
+        self.assertEqual(status, 'done')
+        self.assertEqual(processed, 4)
+        # 4 行段超限 -> 拆成两个 2 行文件，编号顺序递增
+        self.assertTrue((out / '0001_A.xlsx').exists())
+        self.assertTrue((out / '0002_A.xlsx').exists())
+        self.assertFalse((out / '0003_A.xlsx').exists())

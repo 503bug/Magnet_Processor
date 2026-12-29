@@ -54,6 +54,7 @@ def _env_int(name, default, lo, hi):
 # ========== 用户可调配置 ==========
 CHUNK_SIZE = 100                # 每处理 100 行保存一次检查点（断点续传粒度）
 FILE_ROWS = 1000                # 每 1000 行保存一个输出 Excel 文件（2000 行曾超 GitHub 100MB 单文件上限）
+MAX_OUTPUT_MB = 90              # 输出文件体积上限（MB）；超限分段自动对半拆分，避开 GitHub 100MB 硬上限
 BATCH_SIZE = CHUNK_SIZE         # 兼容旧引用
 MAX_RETRIES = 5                 # 图片下载重试次数
 API_MAX_RETRIES = 3             # API 单轮内重试次数（少重试省配额，失败靠下一轮逐行重试）
@@ -1883,15 +1884,35 @@ def process_single_file(file_path, base_name, output_dir, progress_manager,
                 return
             if any(r['state'] == 'pending' for r in block_rows):
                 return
-            block_num = finalized // FILE_ROWS + 1
-            results = [{
-                'magnet': r['magnet'], 'name': r['name'], 'count': r['count'],
-                'size': r['size'], 'row_num': r['row_num'],
-                'extra': _deserialize_extra(r.get('extra')),
-                'temp_files': [str(ck_dir / img) for img in r.get('images', [])],
-            } for r in block_rows]
-            filename = save_batch_to_file(results, headers, block_num,
-                                          output_dir, base_name)
+            # 编号按实际生成文件顺序递增（自适应拆分后与行数不再固定对应）
+            block_num = max(state.get('batches_created') or [0]) + 1
+            # 自适应拆分：截图原图体积无上限，固定行数分段仍可能超
+            # GitHub 100MB 硬上限（2026-12-29 File_012 的 1000 行段达
+            # 183.89MB）。生成后超 MAX_OUTPUT_MB 就对半拆（粒度
+            # CHUNK_SIZE 行），先定稿前半段，剩余行下一轮循环继续。
+            seg_len = len(block_rows)
+            while True:
+                seg_rows = block_rows[:seg_len]
+                results = [{
+                    'magnet': r['magnet'], 'name': r['name'], 'count': r['count'],
+                    'size': r['size'], 'row_num': r['row_num'],
+                    'extra': _deserialize_extra(r.get('extra')),
+                    'temp_files': [str(ck_dir / img) for img in r.get('images', [])],
+                } for r in seg_rows]
+                filename = save_batch_to_file(results, headers, block_num,
+                                              output_dir, base_name)
+                size_mb = (output_dir / filename).stat().st_size / 1048576
+                if size_mb <= MAX_OUTPUT_MB or seg_len <= CHUNK_SIZE:
+                    if size_mb > MAX_OUTPUT_MB:
+                        print(f"  ⚠️ {filename} {size_mb:.1f}MB 超上限且已拆到"
+                              f"最小粒度 {seg_len} 行，仍尝试推送")
+                    break
+                print(f"  ✂️ {filename} {size_mb:.1f}MB 超 {MAX_OUTPUT_MB}MB，"
+                      f"分段 {seg_len} 行对半拆分重试")
+                (output_dir / filename).unlink(missing_ok=True)
+                seg_len = max(CHUNK_SIZE, (seg_len // 2 // CHUNK_SIZE) * CHUNK_SIZE)
+            block_rows = seg_rows
+            block_end = finalized + seg_len
             # 记录重试满 10 次被标注的行，供 --retry-failed 定位
             marked = [r['row_num'] for r in block_rows
                       if '仍失败' in (r.get('name') or '')]
