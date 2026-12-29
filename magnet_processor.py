@@ -1990,6 +1990,11 @@ def process_single_file(file_path, base_name, output_dir, progress_manager,
                 git_commit_files(output_dir)
             try_finalize_blocks()
 
+        # 无条件先尝试定稿：检查点已完整覆盖且无待重试行时，
+        # 若只在重试/新批次后定稿，会出现定稿永远不被调用的死锁
+        # （2026-12-27 File_012 卡死，连续多轮处理 0 行）。
+        try_finalize_blocks()
+
         # ---- 第二阶段：处理新行，每 100 行存检查点 ----
         while next_index < total_rows:
             chunk = rows[next_index:next_index + CHUNK_SIZE]
@@ -2037,6 +2042,12 @@ def process_single_file(file_path, base_name, output_dir, progress_manager,
     if pending_total and next_index >= total_rows:
         print(f"  ⏸ {file_path.name} 还有 {pending_total} 行待重试，下一轮继续")
         return finalized_this_run, 'pending_retry'
+    if next_index >= total_rows and finalized < total_rows:
+        # 检查点覆盖完整、无待重试行却仍无法定稿（如检查点缺失/损坏）：
+        # 标记阻塞让主程序继续其他文件，不要误报运行时间上限退出整轮。
+        print(f"  ⛔ {file_path.name} 检查点覆盖至 {next_index} 但定稿仅 "
+              f"{finalized}/{total_rows}，跳过该文件继续其他文件")
+        return finalized_this_run, 'blocked'
     print(f"  ⏳ 文件 {file_path.name} 部分完成: 定稿 {finalized}/{total_rows}，"
           f"检查点至 {next_index}，待重试 {pending_total} 行")
     return finalized_this_run, 'partial_time'
