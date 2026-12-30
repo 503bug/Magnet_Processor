@@ -230,8 +230,8 @@
     "processed_rows": 5000,
     "total_rows": 5000,
     "file_hash": "015079af44c04126d82a00b0422bfe21",
-    "completed": false,
-    "last_modified": "2026-12-30T03:47:37.458538",
+    "completed": true,
+    "last_modified": "2026-12-30T03:47:43.161947",
     "batches_created": [
       1,
       2,
@@ -891,5 +891,5 @@
     "read_error_hash": "",
     "base_name": "File_059"
   },
-  "_updated_at": "2026-12-30T03:47:37.458553"
+  "_updated_at": "2026-12-30T04:52:14.283104"
 }
