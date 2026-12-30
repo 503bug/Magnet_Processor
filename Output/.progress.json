@@ -252,9 +252,9 @@
     "total_rows": 5000,
     "file_hash": "88fb7d5d865ea342ef3ba018aab3f90b",
     "completed": false,
-    "last_modified": "2026-12-30T05:42:49.813024",
+    "last_modified": "2026-12-30T05:56:32.421538",
     "batches_created": [],
-    "next_index": 1200,
+    "next_index": 1300,
     "failed_rows": [],
     "failed_batches": [],
     "failed_batch_starts": {},
@@ -891,5 +891,5 @@
     "read_error_hash": "",
     "base_name": "File_059"
   },
-  "_updated_at": "2026-12-30T05:42:49.813040"
+  "_updated_at": "2026-12-30T05:56:32.421554"
 }
